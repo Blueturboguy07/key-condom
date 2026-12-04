@@ -3,12 +3,12 @@
   <channel>
     <title>Key Condom</title>
     <item>
-      <title>0.1.4</title>
-      <pubDate>Fri, 04 Dec 2026 15:32:13 +0000</pubDate>
-      <sparkle:version>104</sparkle:version>
-      <sparkle:shortVersionString>0.1.4</sparkle:shortVersionString>
+      <title>0.1.5</title>
+      <pubDate>Fri, 04 Dec 2026 15:40:05 +0000</pubDate>
+      <sparkle:version>105</sparkle:version>
+      <sparkle:shortVersionString>0.1.5</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/Blueturboguy07/key-condom/releases/download/v0.1.4/key-condom-mac.zip" type="application/octet-stream" sparkle:edSignature="AR0vJhE9uHIVERS4i/qSNnz4Acv6/WwGBrAlMThXupyUS+xEcSePoYZ/MFzKuzqcUzspa4iRKQc+X7wQzk2wCQ==" length="1589739" />
+      <enclosure url="https://github.com/Blueturboguy07/key-condom/releases/download/v0.1.5/key-condom-mac.zip" type="application/octet-stream" sparkle:edSignature="k2+aGWBQACA+m28FnwMAEe7Vzk5b8e5k5WKVtRRO64S7fHvQmhjdyWC7qkdUgBJJWrpH3UJGmEXnessesVcgDA==" length="1589719" />
     </item>
   </channel>
 </rss>
