@@ -2,9 +2,14 @@
 
 Key Condom moves an API key from A to B for an agent. The agent never sees the key.
 
-- One Python file (standard library only) and one Swift file for the animation. macOS only.
+![Key Condom stretches over a token field and takes the characters](docs/grab.png)
+
+The picture is from the automated test. The token in it is fake.
+
+- One Python file (standard library only) and one native helper for the animation: Swift on macOS, C# on Windows.
 - A clear plastic condom hovers on the screen. It wraps the key and goes into the field with it.
-- The key stays in the macOS Keychain (encrypted by the system).
+- The key stays in the macOS Keychain. On Windows it stays in a file that Windows encrypts for your account (DPAPI).
+- Key Condom sends no key to any server.
 - Each command prints the name and the length of the key. It never prints the key.
 - A key deletes itself after 15 minutes.
 
