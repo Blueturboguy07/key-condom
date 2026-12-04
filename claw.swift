@@ -1092,20 +1092,38 @@ func focusedElement(_ app: AXUIElement) -> AXUIElement? {
     return e
 }
 func findFields(_ app: AXUIElement) -> [(AXUIElement, [String: Any])] {
+    var webAreas = 0, webLive = 0
     func walk() -> [(AXUIElement, [String: Any])] {
         var out: [(AXUIElement, [String: Any])] = []
         var queue: [AXUIElement] = [axElem(app, "AXFocusedWindow") ?? app]
         var seen = 0
+        webAreas = 0; webLive = 0
         let stop = Date().addingTimeInterval(3)
         while !queue.isEmpty, seen < 8000, Date() < stop {
             let e = queue.removeFirst(); seen += 1
             if isEditable(e), let d = describe(e) { out.append((e, d)); continue }
-            if let kids = axAttr(e, "AXChildren") as? [AXUIElement] { queue.append(contentsOf: kids) }
+            let kids = axAttr(e, "AXChildren") as? [AXUIElement] ?? []
+            if axStr(e, "AXRole") == "AXWebArea" { webAreas += 1; if !kids.isEmpty { webLive += 1 } }
+            queue.append(contentsOf: kids)
         }
         return out
     }
     var found = walk()
-    if found.isEmpty { wakeWebTree(app); found = walk() }
+    // A browser or an Electron app gives its page to the Accessibility API only after a request, and then
+    // it builds the page tree in the background. The address bar is there before the page fields are.
+    var pid: pid_t = 0
+    AXUIElementGetPid(app, &pid)
+    let mark = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".keycondom/woke-\(pid)")
+    let woke = FileManager.default.fileExists(atPath: mark.path)
+    if webLive == 0 && (!woke || webAreas > 0 || found.isEmpty) {
+        wakeWebTree(app)
+        found = walk()
+        var tries = 0
+        while webAreas > 0 && webLive == 0 && tries < 8 { usleep(350_000); found = walk(); tries += 1 }
+        if webLive > 0 { usleep(300_000); found = walk() }       // the tree can still grow for a moment
+        try? FileManager.default.createDirectory(at: mark.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: mark.path, contents: nil)
+    }
     found.sort { a, b in
         let ay = a.1["y"] as! CGFloat, by = b.1["y"] as! CGFloat
         return abs(ay - by) > 4 ? ay < by : (a.1["x"] as! CGFloat) < (b.1["x"] as! CGFloat)

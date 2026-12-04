@@ -26,7 +26,7 @@ jobs:
           osascript -e 'tell application "Google Chrome" to activate'
           sleep 2
           ./claw trust
-          ./keycondom.py fields || { sleep 5; ./keycondom.py fields; }
+          ./keycondom.py fields
           ( for i in $(seq 1 14); do screencapture -x "shots/grab$i.png"; sleep 0.3; done ) &
           ./keycondom.py grab dash --field "Access token"
           wait
