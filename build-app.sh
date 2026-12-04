@@ -39,7 +39,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$BUILD</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>SUFeedURL</key><string>https://raw.githubusercontent.com/Blueturboguy07/key-condom/main/appcast.xml</string>
+<key>SUFeedURL</key><string>https://publikhq.com/api/updates/key-condom/appcast.xml</string>
 <key>SUPublicEDKey</key><string>jkcyuKtwoMXnfeDrTVOpjPm+sJ/rOycdaiTSSrSOhRc=</string>
 <key>SUEnableAutomaticChecks</key><true/>
 <key>SUAutomaticallyUpdate</key><true/>

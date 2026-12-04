@@ -29,8 +29,6 @@ MAC="$T/mac/dist/key-condom-mac.zip"; DMG="$T/mac/dist/KeyCondom.dmg"
 WIN="$T/win/key-condom-windows.zip"; EXE="$T/win/KeyCondomSetup.exe"
 mv "$T/win/key-condom-setup.exe" "$EXE"
 SIG=$(.sparkle/bin/sign_update -f "$KEY" "$MAC")       # sparkle:edSignature="..." length="..."
-# the .dmg and the .exe are the downloads for people; the Mac zip is what Sparkle installs
-gh release create "v$V" "$DMG" "$EXE" "$MAC" "$WIN" --target "$SHA" --title "Key Condom $V" --notes "${2:-Key Condom $V}"
 cat > appcast.xml <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
@@ -47,6 +45,10 @@ cat > appcast.xml <<XML
   </channel>
 </rss>
 XML
+# publik serves appcast.xml of the published release to the app (publikhq.com/api/updates/key-condom/appcast.xml).
+# The copy in the repository is the feed of versions 0.1.2 to 0.1.4.
+# the .dmg and the .exe are the downloads for people; the Mac zip is what Sparkle installs
+gh release create "v$V" "$DMG" "$EXE" "$MAC" "$WIN" appcast.xml --target "$SHA" --title "Key Condom $V" --notes "${2:-Key Condom $V}"
 git add appcast.xml && git commit -q -m "Update feed: $V" && git push -q
 rm -rf "$T"
 echo "Released $V. The update feed points to it."
