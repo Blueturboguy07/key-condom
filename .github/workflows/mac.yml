@@ -29,21 +29,24 @@ jobs:
           KEYCONDOM_DEBUG=1 ./claw fields | cut -c1-300
           ./keycondom.py fields
           ( for i in $(seq 1 14); do screencapture -x "shots/grab$i.png"; sleep 0.3; done ) &
+          SHOTS=$!
           ./keycondom.py grab dash --field "Access token"
-          wait
+          wait $SHOTS
           ./keycondom.py list
           sleep 3
           osascript -e 'tell application "Google Chrome" to activate'
           sleep 1
           ( for i in $(seq 1 10); do screencapture -x "shots/paste$i.png"; sleep 0.3; done ) &
+          SHOTS=$!
           ./keycondom.py paste dash --field "Token to debug" --burn | tee paste.txt
-          wait
+          wait $SHOTS
           sleep 1
           cat result.json
           python3 -c 'import json; r=json.load(open("result.json")); assert r["match"] and r["len"]==52, r; print("OUTCOME PASS: the target field holds the token,", r["len"], "characters")'
           grep -q "The clipboard is clear" paste.txt
           test -z "$(pbpaste)" && echo "clipboard is empty"
           ./keycondom.py list
+          pkill -f "Google Chrome" || true; pkill -f test/serve.py || true
       - name: Add to agents (fake home)
         run: |
           export HOME="$RUNNER_TEMP/home" KEYCONDOM_HOME="$RUNNER_TEMP/home/.keycondom"; mkdir -p "$HOME"
