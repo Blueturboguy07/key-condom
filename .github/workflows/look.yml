@@ -1,0 +1,32 @@
+name: look
+on:
+  workflow_dispatch:
+jobs:
+  look:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: The demo in the app window
+        run: |
+          mkdir -p shots "$RUNNER_TEMP/tok" && cp publik-app-token.txt "$RUNNER_TEMP/tok/"
+          ./build-app.sh
+          KEYCONDOM_AUTODEMO=1 "dist/Key Condom.app/Contents/MacOS/KeyCondom" &
+          sleep 3
+          for i in $(seq 1 40); do screencapture -x "shots/demo$(printf %02d $i).png"; sleep 0.33; done
+          pkill -f "Key Condom.app/Contents/MacOS/KeyCondom" || true; pkill -f "claw daemon" || true
+      - name: The sign-in window with the Google button
+        run: |
+          export HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME"
+          URL=$(python3 -c "import publik; c=publik.provision(); print(c['embed_url'])")
+          KEYCONDOM_TEST_PRESS=Google ./claw signin "$URL" 2> signin.log &
+          sleep 7;  screencapture -x shots/signin1.png
+          sleep 9;  screencapture -x shots/signin2.png
+          sleep 8;  screencapture -x shots/signin3.png
+          cat signin.log
+          pkill -f "claw signin" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: look
+          path: shots

@@ -177,13 +177,17 @@ final class Sim {
         let rows = CGFloat((n + 2) / 3), col = CGFloat(i % 3), row = CGFloat(i / 3)
         return CGPoint(x: (col - 1) * 5.6 + (rnd() - 0.5) * 1.8, y: -16.5 + (row + 0.5) * 30 / rows + (rnd() - 0.5) * 2.4)
     }
+    var demoText: [Character]? = nil    // the demo only: the characters of the fake key on the fake dashboard
+
     func makeGlyphs(_ count: Int) {
         let n = min(max(count, 6), 16)
+        let demo = demoText
         let set = Array("abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
         let font = CTFontCreateWithName("Menlo-Bold" as CFString, 6.8, nil)
         let fk = NSAttributedString.Key(kCTFontAttributeName as String)
         glyphs = (0..<n).map { i in
-            let ch = i % 5 == 3 ? "-" : String(set[Int(rnd() * CGFloat(set.count)) % set.count])
+            var ch = i % 5 == 3 ? "-" : String(set[Int(rnd() * CGFloat(set.count)) % set.count])
+            if let d = demo, i < d.count { ch = String(d[i]) }
             let fill = CTLineCreateWithAttributedString(NSAttributedString(string: ch, attributes: [
                 fk: font, NSAttributedString.Key(kCTForegroundColorAttributeName as String): rgb(24, 26, 36)]))
             let halo = CTLineCreateWithAttributedString(NSAttributedString(string: ch, attributes: [
@@ -1265,6 +1269,7 @@ func runDaemon() {
                     let o = toView(CGPoint(x: x, y: y))
                     at = CGRect(x: o.x, y: o.y, width: num("w") ?? 28, height: num("h") ?? 28)
                 }
+                sim.demoText = key == "demo" ? (c["demo"] as? String).map { Array($0) } : nil
                 sim.grab(name: key, source: at, count: (c["len"] as? NSNumber)?.intValue ?? 20)
             case "put":
                 guard let x = num("x"), let y = num("y") else { continue }
@@ -1304,24 +1309,46 @@ func runDaemon() {
 /// The publik sign-in page in a window of this app. No browser opens. The session is in memory only.
 final class SignIn: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     var done = false
+    weak var main: WKWebView?
+    var popups: [(NSWindow, WKWebView)] = []
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView.url?.path.hasPrefix("/embed/done") == true && !done {
+        if webView === main && webView.url?.path.hasPrefix("/embed/done") == true && !done {
             done = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { print("done"); exit(0) }
         }
     }
-    // a link that wants a new window stays in this view: never the system browser
+    // The Google and GitHub buttons open a small window (/signin-popup). It is a window of this app: no browser opens.
+    // It shares the memory-only session store of the sign-in page, and it closes itself when it is done.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url { webView.load(URLRequest(url: url)) }
-        return nil
+        let frame = NSRect(x: 0, y: 0, width: 500, height: 680)
+        let pop = WKWebView(frame: frame, configuration: configuration)
+        pop.navigationDelegate = self; pop.uiDelegate = self
+        let w = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        w.title = "Sign in with publik"
+        w.contentView = pop
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        popups.append((w, pop))
+        return pop
     }
-    func windowWillClose(_ notification: Notification) { print(done ? "done" : "closed"); exit(done ? 0 : 1) }
+    func webViewDidClose(_ webView: WKWebView) {
+        if let i = popups.firstIndex(where: { $0.1 === webView }) { let w = popups.remove(at: i).0; w.delegate = nil; w.close() }
+    }
+    func windowWillClose(_ notification: Notification) {
+        let w = notification.object as? NSWindow
+        if let i = popups.firstIndex(where: { $0.0 === w }) { popups.remove(at: i); return }      // a person closed the small window
+        print(done ? "done" : "closed"); exit(done ? 0 : 1)
+    }
 }
 
 func runSignIn(_ text: String) {
     let origin = ProcessInfo.processInfo.environment["PUBLIK_ORIGIN"] ?? "https://publikhq.com"
-    guard let url = URL(string: text), text.hasPrefix(origin + "/embed/") else {
+    // signin=popup: this window can open the small Google / GitHub window, so the page shows those buttons first
+    let asked = text + (text.contains("?") ? "&" : "?") + "signin=popup"
+    guard let url = URL(string: asked), text.hasPrefix(origin + "/embed/") else {
         FileHandle.standardError.write("claw signin: only a publik sign-in page is allowed\n".data(using: .utf8)!)
         exit(64)
     }
@@ -1340,6 +1367,7 @@ func runSignIn(_ text: String) {
     let handler = SignIn()
     let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 720), configuration: config)
     web.navigationDelegate = handler; web.uiDelegate = handler
+    handler.main = web
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 720),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
     window.title = "Sign in with publik"
@@ -1350,6 +1378,13 @@ func runSignIn(_ text: String) {
     web.load(URLRequest(url: url))
     window.makeKeyAndOrderFront(nil)
     app.activate(ignoringOtherApps: true)
+    if let want = ProcessInfo.processInfo.environment["KEYCONDOM_TEST_PRESS"] {      // tests: press the button with this text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            web.evaluateJavaScript("(()=>{const b=[...document.querySelectorAll('button,a')].find(e=>e.innerText.includes(\(String(reflecting: want))));if(b){b.click();return 'pressed'}return [...document.querySelectorAll('button,a')].map(e=>e.innerText).join(' | ')})()") { r, _ in
+                FileHandle.standardError.write("claw signin test: \(r ?? "nil")\n".data(using: .utf8)!)
+            }
+        }
+    }
     withExtendedLifetime(handler) { app.run() }
 }
 
@@ -1382,6 +1417,13 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let m = message.body as? [String: Any], let id = m["id"] as? Int, let op = m["op"] as? String else { return }
         let flags = (m["args"] as? [String] ?? []).filter { $0 == "--claude" || $0 == "--codex" }
+        // demo: the page gives the place of a fake field in its own view; the overlay needs it in screen points
+        var place: [String] = []
+        if let r = m["rect"] as? [Double], r.count == 4, let web = self.web, let win = web.window, let main = NSScreen.screens.first {
+            let content = win.contentRect(forFrameRect: win.frame)
+            let x = content.minX + CGFloat(r[0]), y = main.frame.height - content.maxY + CGFloat(r[1])
+            place = ["--at", "\(Int(x)),\(Int(y)),\(Int(r[2])),\(Int(r[3]))"]
+        }
         if op == "quit" { NSApp.terminate(nil); return }
         DispatchQueue.global().async {
             var reply = "{}"
@@ -1390,6 +1432,8 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
             case "login": reply = self.python(["login"])
             case "integrate": reply = self.python(["integrate", "--json"] + flags)
             case "demo": reply = self.python(["demo"])
+            case "demo_grab": reply = self.python(["demo", "--phase", "grab"] + place)
+            case "demo_put": reply = self.python(["demo", "--phase", "put"] + place)
             case "refresh": reply = self.python(["refresh"])
             default: break
             }
@@ -1434,7 +1478,7 @@ func runApp() {
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
     config.userContentController.add(bridge, name: "kc")
-    let frame = NSRect(x: 0, y: 0, width: 600, height: 720)
+    let frame = NSRect(x: 0, y: 0, width: 600, height: 790)
     let web = WKWebView(frame: frame, configuration: config)
     web.navigationDelegate = bridge
     bridge.web = web
@@ -1444,8 +1488,13 @@ func runApp() {
     window.delegate = bridge
     window.isReleasedWhenClosed = false
     window.center()
-    let page = dir.appendingPathComponent("app.html")
-    web.loadFileURL(page, allowingReadAccessTo: page)
+    var page = dir.appendingPathComponent("app.html")
+    let file = page
+    if ProcessInfo.processInfo.environment["KEYCONDOM_AUTODEMO"] != nil, var c = URLComponents(url: page, resolvingAgainstBaseURL: false) {
+        c.queryItems = [URLQueryItem(name: "autodemo", value: "1")]      // tests: the demo starts with no click
+        page = c.url ?? page
+    }
+    web.loadFileURL(page, allowingReadAccessTo: file)
     window.makeKeyAndOrderFront(nil)
     app.activate(ignoringOtherApps: true)
     withExtendedLifetime(bridge) { app.run() }

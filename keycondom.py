@@ -717,10 +717,26 @@ def cmd_setup(a):
               "Turn on the app that runs your agent (your terminal or Claude). Then run this command again.")
 
 
+DEMO_TEXT = "sk-demo-4f9a-x7Q"      # the fake key of the demo. It is not a key.
+
+
 def cmd_demo(a):
     info = claw_json("rect")
     if not info:
         die("the animation helper is not built. Run: keycondom setup")
+    if a.phase:     # the app window: a fake dashboard gives the place of its fields; no key is read or pasted
+        try:
+            x, y, w, h = (int(v) for v in a.at.split(","))
+        except Exception:
+            die("demo --phase needs --at x,y,w,h")
+        if a.phase == "grab":
+            claw_send("grab", name="demo", len=16, demo=DEMO_TEXT, x=x, y=y, w=w, h=h)
+            time.sleep(3.35)        # pouch, flight, cut, stretch, snap: the characters are in the condom now
+        else:
+            claw_send("put", wait=8.0, name="demo", len=16, x=x, y=y, w=w, h=h)
+            claw_send("drop", name="demo")
+        print(json.dumps({"ok": True}))
+        return
     m = info["mouse"]
     claw_send("grab", name="demo", len=24, x=m["x"] - 90, y=m["y"] - 13, w=180, h=26)
     time.sleep(a.seconds)
@@ -890,6 +906,8 @@ def main():
     sub.add_parser("setup", help="build the animation and ask for the Accessibility permission").set_defaults(fn=cmd_setup)
     s = sub.add_parser("demo", help="show the animation: it wraps a fake key at the pointer and puts it in at the pointer")
     s.add_argument("--seconds", type=float, default=6.0, help="time to move the pointer between grab and drop")
+    s.add_argument("--phase", choices=["grab", "put"], help="the app window: one half of the demo over a fake field")
+    s.add_argument("--at", help="x,y,w,h of the fake field on the screen")
     s.set_defaults(fn=cmd_demo)
     sub.add_parser("list", help="show names, lengths and expiry times").set_defaults(fn=cmd_list)
     s = sub.add_parser("drop", help="delete one key")

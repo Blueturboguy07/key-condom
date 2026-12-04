@@ -1,7 +1,7 @@
 name: windows
 on:
   push:
-    paths-ignore: ["appcast.xml", ".github/workflows/update.yml", ".github/workflows/mac.yml"]
+    paths-ignore: ["appcast.xml", ".github/workflows/update.yml", ".github/workflows/mac.yml", ".github/workflows/look.yml", "app.html"]
   workflow_dispatch:
 jobs:
   windows:

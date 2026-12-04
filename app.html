@@ -12,6 +12,15 @@ h2{font-size:19px;margin:0 0 6px}
 .safe b{display:block;margin-bottom:4px}
 .safe ul{margin:0;padding-left:18px;color:#34343a;font-size:13.5px}
 .card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px}
+.fake{border:1px solid #c9c9cf;border-radius:10px;overflow:hidden;background:#fff;margin-top:12px;box-shadow:0 6px 18px rgba(0,0,0,.08)}
+.fake .bar{display:flex;align-items:center;gap:6px;background:#ececf0;padding:8px 10px;border-bottom:1px solid #d9d9de}
+.fake .bar i{width:10px;height:10px;border-radius:50%;background:#ff5f57}.fake .bar i+i{background:#febc2e}.fake .bar i+i+i{background:#28c840}
+.fake .bar span{flex:1;margin-left:8px;background:#fff;border-radius:6px;padding:3px 10px;font-size:12px;color:var(--mute)}
+.fake .body{padding:14px 16px 18px}
+.fake label{display:block;font-size:12.5px;font-weight:600;margin:0 0 5px}
+.fake .f{height:34px;border:1px solid #bdbdc4;border-radius:7px;padding:0 0 0 16px;display:flex;align-items:center;font:12px ui-monospace,Menlo,monospace;letter-spacing:4px;color:#1a1a1d;white-space:nowrap;overflow:hidden}
+.fake .f span{transition:opacity .25s}
+.fake .f.empty span{color:#a0a0a8;letter-spacing:0;font-family:-apple-system,sans-serif;font-size:13px}
 .dots{display:flex;gap:6px;margin:0 0 12px}
 .dots i{width:26px;height:4px;border-radius:2px;background:var(--line)}
 .dots i.on{background:var(--red)}
@@ -76,13 +85,41 @@ async function add() {
   if (r && r.ok) S.added = true; else S.error = (r && r.error) || "Key Condom could not add the skill file.";
   draw();
 }
+// The demo: two fake windows in this page. The condom takes the fake key from the first one and puts it in the second one.
+const DEMO = "sk-demo-4f9a-x7Q";
+const wait = ms => new Promise(r => setTimeout(r, ms));
+function rectOf(id) { const r = document.getElementById(id).getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }
+function callAt(op, id) {
+  if (!native) return wait(op === "demo_grab" ? 3350 : 1500);
+  return new Promise(done => { const n = ++seq; waiting[n] = done; native.postMessage({id: n, op, args: [], rect: rectOf(id)}); });
+}
+function demoView(note) {
+  document.getElementById("dots").innerHTML = "";
+  $(`<h2>The demo</h2><p class="note" id="dnote">${note}</p>
+    <div class="fake"><div class="bar"><i></i><i></i><i></i><span>dashboard.example.com/api-keys</span></div>
+      <div class="body"><label>Your API key (fake)</label><div class="f" id="dsrc"><span>${DEMO}</span></div></div></div>
+    <div class="fake"><div class="bar"><i></i><i></i><i></i><span>app.example.com/settings</span></div>
+      <div class="body"><label>Paste the API key</label><div class="f empty" id="ddst"><span>Empty</span></div></div></div>
+    <div class="row"><button id="dback" disabled onclick="S.demo=false;draw()">Back</button><button class="main" id="dagain" disabled onclick="demo()">Again</button></div>`);
+}
 async function demo() {
-  const b = document.getElementById("demo");
-  b.disabled = true; b.textContent = "Look at your pointer";
-  await call("demo");
-  b.disabled = false; b.textContent = "Show the animation";
+  S.demo = true;
+  document.getElementById("demo").style.visibility = "hidden";
+  demoView("Key Condom takes the key out of the first window.");
+  await wait(350);
+  const src = document.querySelector("#dsrc span");
+  setTimeout(() => { src.style.opacity = 0; }, 2150);        // the scissors cut: the characters are loose now
+  await callAt("demo_grab", "dsrc");
+  document.getElementById("dnote").textContent = "The key is in the condom. Your agent does not see it.";
+  await wait(2600);
+  document.getElementById("dnote").textContent = "Key Condom puts the key into the second window.";
+  await callAt("demo_put", "ddst");
+  const dst = document.getElementById("ddst"); dst.classList.remove("empty"); dst.firstChild.textContent = DEMO;
+  document.getElementById("dnote").textContent = "Done. This key was fake. Nothing was read or sent.";
+  document.getElementById("dback").disabled = false; document.getElementById("dagain").disabled = false;
 }
 function draw() {
+  document.getElementById("demo").style.visibility = "visible";
   const at = pages.indexOf(S.page);
   document.getElementById("dots").innerHTML = pages.map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("");
   const err = S.error ? `<p class="err">${S.error}</p>` : "";
@@ -119,5 +156,6 @@ function draw() {
   if (S.page === "signin" && S.status.signed_in) S.page = "os";
   if (!S.os) S.os = "mac";
   draw();
+  if (test.get("autodemo")) setTimeout(demo, 1500);
 })();
 </script></body></html>
