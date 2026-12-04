@@ -25,7 +25,33 @@ done
 T=$(mktemp -d)
 gh run download "$RUN_mac" -n mac -D "$T/mac" >/dev/null
 gh run download "$RUN_windows" -n key-condom-windows -D "$T/win" >/dev/null
-MAC="$T/mac/dist/key-condom-mac.zip"; DMG="$T/mac/dist/KeyCondom.dmg"
+# The Mac files are built here, not on the runner: this Mac has the Developer ID certificate and the notary profile.
+SIGN_ID="${SIGN_ID:-Developer ID Application: Mann Bellani (R5R3ZS54LV)}"; PROFILE="${NOTARY_PROFILE:-publik}"
+notarize() {    # submit, then ask for the result: --wait can hang
+  ID=$(xcrun notarytool submit "$1" --keychain-profile "$PROFILE" --no-wait 2>&1 | awk '/^ *id:/{print $2; exit}')
+  [ -n "$ID" ] || { echo "notarytool did not accept the upload of $1"; exit 1; }
+  for i in $(seq 1 90); do
+    ST=$(xcrun notarytool info "$ID" --keychain-profile "$PROFILE" 2>&1 | awk '/^ *status:/{print $2; exit}')
+    [ "$ST" = "Accepted" ] && return 0
+    [ "$ST" = "Invalid" ] || [ "$ST" = "Rejected" ] && { xcrun notarytool log "$ID" --keychain-profile "$PROFILE" | head -40; exit 1; }
+    sleep 10
+  done
+  echo "Apple gave no answer for $1 in 15 minutes (id $ID)"; exit 1
+}
+SIGN_ID="$SIGN_ID" ./build-app.sh
+APP="dist/Key Condom.app"
+MAC="$T/key-condom-mac.zip"; DMG="$T/KeyCondom.dmg"
+ditto -c -k --keepParent "$APP" "$T/upload.zip"
+notarize "$T/upload.zip"
+xcrun stapler staple "$APP"
+ditto -c -k --keepParent "$APP" "$MAC"                   # the stapled app: what Sparkle installs
+mkdir "$T/stage" && ditto "$APP" "$T/stage/Key Condom.app" && ln -s /Applications "$T/stage/Applications"
+hdiutil create -quiet -volname "Key Condom" -srcfolder "$T/stage" -ov -format UDZO "$DMG"
+codesign --force --timestamp --sign "$SIGN_ID" "$DMG"
+notarize "$DMG"
+xcrun stapler staple "$DMG"
+spctl -a -t open --context context:primary-signature -v "$DMG"
+spctl -a -t exec -v "$APP"
 WIN="$T/win/key-condom-windows.zip"; EXE="$T/win/KeyCondomSetup.exe"
 mv "$T/win/key-condom-setup.exe" "$EXE"
 SIG=$(.sparkle/bin/sign_update -f "$KEY" "$MAC")       # sparkle:edSignature="..." length="..."

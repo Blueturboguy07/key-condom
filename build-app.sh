@@ -46,5 +46,20 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>SUScheduledCheckInterval</key><integer>86400</integer>
 </dict></plist>
 PLIST
-codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
+if [ -n "$SIGN_ID" ]; then
+  # Developer ID with the hardened runtime, inside first: Apple notarizes only this
+  S="codesign --force --options runtime --timestamp --sign"
+  F="$APP/Contents/Frameworks/Sparkle.framework"
+  $S "$SIGN_ID" "$F/Versions/B/XPCServices/Installer.xpc"
+  $S "$SIGN_ID" --preserve-metadata=entitlements "$F/Versions/B/XPCServices/Downloader.xpc"
+  $S "$SIGN_ID" "$F/Versions/B/Autoupdate"
+  $S "$SIGN_ID" "$F/Versions/B/Updater.app"
+  $S "$SIGN_ID" "$F"
+  $S "$SIGN_ID" claw                       # the copy next to keycondom.py
+  $S "$SIGN_ID" "$R/claw"
+  $S "$SIGN_ID" "$APP"
+  codesign --verify --deep --strict "$APP"
+else
+  codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
+fi
 echo "Built $APP $V ($BUILD)"
