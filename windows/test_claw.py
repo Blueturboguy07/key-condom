@@ -226,7 +226,7 @@ def e2e():
     shutil.rmtree(home, ignore_errors=True)
     env = dict(os.environ, KEYCONDOM_HOME=str(home))
     env.pop("PUBLIK_APP_TOKEN", None)
-    kc = [sys.executable, str(ROOT / "keycondom.py")]
+    kc = [os.environ["KC_EXE"]] if os.environ.get("KC_EXE") else [sys.executable, str(ROOT / "keycondom.py")]
     form, lenf = start_form()
     try:
         r = subprocess.run(kc + ["fields"], env=env, capture_output=True, text=True, timeout=60)

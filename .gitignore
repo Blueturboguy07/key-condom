@@ -10,3 +10,4 @@ claw.x86_64
 app.bin
 app.arm64
 app.x86_64
+build/

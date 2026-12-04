@@ -24,7 +24,11 @@ INDEX = HOME / "index.json"
 DEFAULT_TTL_MIN = 15
 CLIP_CLEAR_S = 30
 WIN = sys.platform == "win32"
-CLAW = Path(__file__).resolve().parent / ("claw.exe" if WIN else "claw")
+FROZEN = getattr(sys, "frozen", False)      # the Windows installer ships this file as keycondom.exe, with Python inside
+BASE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+CLAW = BASE / ("claw.exe" if WIN else "claw")
+if FROZEN and not os.environ.get("PUBLIK_APP_TOKEN") and (BASE / "publik-app-token.txt").exists():
+    os.environ["PUBLIK_APP_TOKEN"] = (BASE / "publik-app-token.txt").read_text().strip()
 PASTE_KEY = "Ctrl+V" if WIN else "Cmd+V"
 # a helper process that lives after this command ends, with no console window
 DETACHED = {"creationflags": 0x08000000 | 0x00000200} if WIN else {"start_new_session": True}
@@ -191,7 +195,7 @@ def clip_set(text):
 
 def spawn(*args):
     subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), *args],
+        [sys.executable, *args] if FROZEN else [sys.executable, os.path.abspath(__file__), *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, **DETACHED)
 
@@ -418,7 +422,7 @@ def cmd_login(a):
 
 # ---------- the app: status and "add to my agent" ----------
 
-HERE = Path(__file__).resolve().parent
+HERE = BASE
 SKILL_SRC = HERE / "skills" / "key-condom" / "SKILL.md"
 AGENTS = {"claude": Path.home() / ".claude", "codex": Path.home() / ".codex"}
 BIN = HOME / "bin" / "keycondom.cmd" if WIN else Path.home() / ".local" / "bin" / "keycondom"
@@ -455,6 +459,10 @@ def install_command():
     """Make `keycondom` a command. A copy inside an app bundle moves to ~/.keycondom/bin first, so the app can move or go."""
     import shutil
     src = HERE
+    if FROZEN:      # the installed program is the command: the .cmd file starts it in place
+        BIN.parent.mkdir(parents=True, exist_ok=True)
+        BIN.write_text(f'@echo off\r\n"{sys.executable}" %*\r\n')
+        return
     if WIN or ".app/Contents/" in str(HERE):
         dest = HOME / "bin"
         dest.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -542,6 +550,8 @@ def cmd_onboard(a):
                   "     Copy my API key from this page into the .env file with Key Condom.")
             if not WIN:
                 print(f"  3. macOS asks for the Accessibility permission the first time. Allow it for the app that runs {agent}.")
+    if FROZEN:
+        input("\nDone. Press Enter to close this window.")
 
 
 # ---------- commands ----------

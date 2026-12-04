@@ -25,9 +25,12 @@ done
 T=$(mktemp -d)
 gh run download "$RUN_mac" -n mac -D "$T/mac" >/dev/null
 gh run download "$RUN_windows" -n key-condom-windows -D "$T/win" >/dev/null
-MAC="$T/mac/dist/key-condom-mac.zip"; WIN="$T/win/key-condom-windows.zip"
+MAC="$T/mac/dist/key-condom-mac.zip"; DMG="$T/mac/dist/KeyCondom.dmg"
+WIN="$T/win/key-condom-windows.zip"; EXE="$T/win/KeyCondomSetup.exe"
+mv "$T/win/key-condom-setup.exe" "$EXE"
 SIG=$(.sparkle/bin/sign_update -f "$KEY" "$MAC")       # sparkle:edSignature="..." length="..."
-gh release create "v$V" "$MAC" "$WIN" --target "$SHA" --title "Key Condom $V" --notes "${2:-Key Condom $V}"
+# the .dmg and the .exe are the downloads for people; the Mac zip is what Sparkle installs
+gh release create "v$V" "$DMG" "$EXE" "$MAC" "$WIN" --target "$SHA" --title "Key Condom $V" --notes "${2:-Key Condom $V}"
 cat > appcast.xml <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">

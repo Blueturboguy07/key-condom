@@ -29,10 +29,46 @@ jobs:
       - name: End to end through keycondom.py
         if: ${{ !cancelled() }}
         run: python windows/test_claw.py e2e
-      - name: Package dist/key-condom-windows.zip
+      - name: Build keycondom.exe (Python inside, no Python needed on the user's computer)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pyinstaller
+          python -m PyInstaller --noconfirm --onedir --console --name keycondom --hidden-import publik --distpath build/pyi --workpath build/work --specpath build keycondom.py
+          Copy-Item claw.exe build/pyi/keycondom/
+          New-Item -ItemType Directory -Force build/pyi/keycondom/skills/key-condom | Out-Null
+          Copy-Item skills/key-condom/SKILL.md build/pyi/keycondom/skills/key-condom/
+      - name: End to end through keycondom.exe
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:KC_EXE = "$PWD\build\pyi\keycondom\keycondom.exe"
+          python windows/test_claw.py e2e
+      - name: Package dist/key-condom-windows.zip and dist/key-condom-setup.exe
         shell: pwsh
         run: |
           Move-Item "$env:RUNNER_TEMP/tok/publik-app-token.txt" . -Force
+          Copy-Item publik-app-token.txt build/pyi/keycondom/
+          $env:KC_VERSION = (Get-Content VERSION).Trim()
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Q windows\setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "the installer build failed" }
+          Get-Item dist/key-condom-setup.exe
+          # the installer installs with no questions, and the installed program runs
+          $p = Start-Process dist\key-condom-setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer exit code is $($p.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\Key Condom\keycondom.exe"
+          $env:USERPROFILE = "$env:RUNNER_TEMP\home"; New-Item -ItemType Directory -Force $env:USERPROFILE | Out-Null
+          $env:KEYCONDOM_HOME = "$env:USERPROFILE\.keycondom"
+          $s = & $exe status | ConvertFrom-Json
+          if (-not $s.token) { throw "the installed program has no app token" }
+          & $exe integrate --claude --codex
+          if ($LASTEXITCODE -ne 0) { throw "integrate failed" }
+          if (!(Test-Path "$env:USERPROFILE\.claude\skills\key-condom\SKILL.md") -or !(Test-Path "$env:USERPROFILE\.codex\skills\key-condom\SKILL.md")) { throw "no skill files" }
+          & "$env:KEYCONDOM_HOME\bin\keycondom.cmd" list
+          if ($LASTEXITCODE -ne 3) { throw "the sign-in gate must stop this command with exit 3, got $LASTEXITCODE" }
+          Write-Host "INSTALLER PASS"
           $items = @("claw.exe", "keycondom.py", "publik.py", "publik-app-token.txt", "skills")
           if (Test-Path install.cmd) { $items += "install.cmd" }
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -57,4 +93,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: key-condom-windows
-          path: dist/key-condom-windows.zip
+          path: |
+            dist/key-condom-windows.zip
+            dist/key-condom-setup.exe

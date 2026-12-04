@@ -60,6 +60,10 @@ jobs:
           test -f "dist/Key Condom.app/Contents/Resources/publik-app-token.txt"
           lipo -archs "dist/Key Condom.app/Contents/MacOS/KeyCondom"
           cd dist && ditto -c -k --keepParent "Key Condom.app" key-condom-mac.zip
+          # the download for people: a disk image with the app and a link to Applications
+          mkdir stage && ditto "Key Condom.app" "stage/Key Condom.app" && ln -s /Applications stage/Applications
+          hdiutil create -volname "Key Condom" -srcfolder stage -ov -format UDZO KeyCondom.dmg
+          hdiutil verify KeyCondom.dmg
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -68,3 +72,4 @@ jobs:
             shots
             out
             dist/key-condom-mac.zip
+            dist/KeyCondom.dmg
