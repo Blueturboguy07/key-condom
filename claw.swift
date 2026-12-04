@@ -15,6 +15,9 @@
 import AppKit
 import ApplicationServices
 import WebKit
+#if SPARKLE
+import Sparkle
+#endif
 
 // ---------------------------------------------------------------- maths
 
@@ -1379,7 +1382,7 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let m = message.body as? [String: Any], let id = m["id"] as? Int, let op = m["op"] as? String else { return }
         let flags = (m["args"] as? [String] ?? []).filter { $0 == "--claude" || $0 == "--codex" }
-        if op == "quit" { exit(0) }
+        if op == "quit" { NSApp.terminate(nil); return }
         DispatchQueue.global().async {
             var reply = "{}"
             switch op {
@@ -1387,6 +1390,7 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
             case "login": reply = self.python(["login"])
             case "integrate": reply = self.python(["integrate", "--json"] + flags)
             case "demo": reply = self.python(["demo"])
+            case "refresh": reply = self.python(["refresh"])
             default: break
             }
             let quoted = String(data: (try? JSONSerialization.data(withJSONObject: [reply])) ?? Data("[\"{}\"]".utf8), encoding: .utf8) ?? "[\"{}\"]"
@@ -1397,7 +1401,8 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         decisionHandler(action.request.url?.isFileURL == true ? .allow : .cancel)
     }
-    func windowWillClose(_ notification: Notification) { exit(0) }
+    // terminate, not exit: Sparkle installs a downloaded update when the app quits
+    func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 }
 
 /// The folder of keycondom.py and app.html: Contents/Resources in an app bundle, else the folder of this binary.
@@ -1413,6 +1418,15 @@ func runApp() {
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     let menu = NSMenu(), main = NSMenu(), item = NSMenuItem()
+    #if SPARKLE
+    // Updates: Sparkle reads the feed (SUFeedURL in Info.plist), checks the signature of the download, and installs it.
+    let updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    let check = NSMenuItem(title: "Check for Updates…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+    check.target = updates
+    main.addItem(check)
+    main.addItem(NSMenuItem.separator())
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { updates.updater.checkForUpdatesInBackground() }
+    #endif
     main.addItem(withTitle: "Quit Key Condom", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     item.submenu = main; menu.addItem(item); app.mainMenu = menu
 

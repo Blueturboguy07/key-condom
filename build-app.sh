@@ -1,14 +1,28 @@
 #!/bin/sh
-# Build "dist/Key Condom.app": the first-run window plus the command-line tool.
+# Build "dist/Key Condom.app": the first-run window (with Sparkle updates) plus the command-line tool.
 set -e
 cd "$(dirname "$0")"
-# one binary for Apple silicon and Intel
-swiftc -O claw.swift -target arm64-apple-macos12.0 -o claw.arm64
-swiftc -O claw.swift -target x86_64-apple-macos12.0 -o claw.x86_64
-lipo -create claw.arm64 claw.x86_64 -output claw && rm claw.arm64 claw.x86_64
+V=$(cat VERSION)
+BUILD=$(echo "$V" | awk -F. '{print $1*10000+$2*100+$3}')
+SP=.sparkle
+if [ ! -d "$SP/Sparkle.framework" ]; then      # the official Sparkle release, checked against its checksum
+  mkdir -p "$SP"
+  curl -sL -o "$SP/Sparkle.tar.xz" https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-2.10.1.tar.xz
+  echo "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27  $SP/Sparkle.tar.xz" | shasum -a 256 -c
+  tar -xf "$SP/Sparkle.tar.xz" -C "$SP"
+fi
+# the tool: one binary for Apple silicon and Intel, no Sparkle in it
+for A in arm64 x86_64; do
+  swiftc -O claw.swift -target $A-apple-macos12.0 -o claw.$A
+  swiftc -O claw.swift -D SPARKLE -F "$SP" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -target $A-apple-macos12.0 -o app.$A
+done
+lipo -create claw.arm64 claw.x86_64 -output claw
+lipo -create app.arm64 app.x86_64 -output app.bin
+rm claw.arm64 claw.x86_64 app.arm64 app.x86_64
 APP="dist/Key Condom.app"; R="$APP/Contents/Resources"
-rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$R/skills/key-condom"
-cp claw "$APP/Contents/MacOS/KeyCondom"
+rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$R/skills/key-condom"
+mv app.bin "$APP/Contents/MacOS/KeyCondom"
+ditto "$SP/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 cp claw keycondom.py publik.py app.html "$R/"
 cp skills/key-condom/SKILL.md "$R/skills/key-condom/"
 [ -f publik-app-token.txt ] && cp publik-app-token.txt "$R/"
@@ -21,11 +35,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>com.publik.keycondom</string>
 <key>CFBundleExecutable</key><string>KeyCondom</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.1</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>$V</string>
+<key>CFBundleVersion</key><string>$BUILD</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>SUFeedURL</key><string>https://raw.githubusercontent.com/Blueturboguy07/key-condom/main/appcast.xml</string>
+<key>SUPublicEDKey</key><string>jkcyuKtwoMXnfeDrTVOpjPm+sJ/rOycdaiTSSrSOhRc=</string>
+<key>SUEnableAutomaticChecks</key><true/>
+<key>SUAutomaticallyUpdate</key><true/>
+<key>SUScheduledCheckInterval</key><integer>86400</integer>
 </dict></plist>
 PLIST
 codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
-echo "Built $APP"
+echo "Built $APP $V ($BUILD)"

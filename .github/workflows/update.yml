@@ -1,0 +1,44 @@
+name: update
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: "Release tag to start from, for example v0.1.2"
+        required: true
+jobs:
+  sparkle:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Old version updates itself from the live feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -x
+          WANT=$(cat VERSION)
+          mkdir -p "$RUNNER_TEMP/a" && cd "$RUNNER_TEMP/a"
+          gh release download "${{ inputs.from }}" -R "$GITHUB_REPOSITORY" -p key-condom-mac.zip
+          ditto -x -k key-condom-mac.zip .
+          APP="$PWD/Key Condom.app"
+          HAVE=$(defaults read "$APP/Contents/Info" CFBundleShortVersionString)
+          echo "start: $HAVE, the feed must bring: $WANT"
+          test "$HAVE" != "$WANT"
+          open "$APP"
+          sleep 75
+          screencapture -x "$RUNNER_TEMP/open.png" || true
+          osascript -e 'tell application id "com.publik.keycondom" to quit' || pkill -TERM -f "Key Condom.app/Contents/MacOS/KeyCondom" || true
+          for i in $(seq 1 30); do
+            NOW=$(defaults read "$APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo none)
+            [ "$NOW" = "$WANT" ] && break
+            sleep 4
+          done
+          echo "after: $NOW"
+          test "$NOW" = "$WANT"
+          codesign -v "$APP"
+          echo "UPDATE PASS: $HAVE -> $NOW through Sparkle"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: update
+          path: ${{ runner.temp }}/open.png

@@ -30,12 +30,14 @@ ol li{margin:5px 0}
 h3{font-size:15px;margin:16px 0 0}
 code{font:12.5px ui-monospace,Menlo,monospace;background:#f0eff0;border-radius:5px;padding:1px 5px;-webkit-user-select:text;user-select:text}
 </style></head><body><main>
+<button id="demo" style="float:right;margin-top:2px" onclick="demo()">Show the animation</button>
 <h1>Key Condom</h1>
 <p class="tag">Your agent moves an API key. Your agent never sees the key.</p>
 <div class="safe"><b>Your keys do not leave this Mac.</b>
 <ul>
 <li>Key Condom sends no key to publik, to us, or to any server.</li>
 <li>A key stays in the macOS Keychain and deletes itself after 15 minutes.</li>
+<li>The animation shows random characters. It never gets the key.</li>
 <li>publik gets only your sign-in and a count that you used the app: app name, version and system.</li>
 </ul></div>
 <div class="card"><div class="dots" id="dots"></div><div id="step"></div></div>
@@ -74,6 +76,12 @@ async function add() {
   if (r && r.ok) S.added = true; else S.error = (r && r.error) || "Key Condom could not add the skill file.";
   draw();
 }
+async function demo() {
+  const b = document.getElementById("demo");
+  b.disabled = true; b.textContent = "Look at your pointer";
+  await call("demo");
+  b.disabled = false; b.textContent = "Show the animation";
+}
 function draw() {
   const at = pages.indexOf(S.page);
   document.getElementById("dots").innerHTML = pages.map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("");
@@ -103,9 +111,10 @@ function draw() {
       <li>macOS asks for the Accessibility permission the first time. Allow it for the app that runs ${NAME[a]}${a === "claude" ? " (your terminal or the Claude app)" : " (your terminal or the Codex app)"}.</li>
     </ol>`).join("");
   $(`<h2>Add Key Condom to ${names}</h2>${top}${per}
-     ${S.added ? `<div class="row"><button onclick="call('demo')">Show the animation</button><button class="main" onclick="call('quit')">Close</button></div><p class="note">The demo uses a fake key. You can close this window. The command <code>keycondom</code> stays.</p>` : ""}`);
+     ${S.added ? `<div class="row"><span></span><button class="main" onclick="call('quit')">Close</button></div><p class="note">You can close this window. The command <code>keycondom</code> stays.</p>` : ""}`);
 }
 (async () => {
+  call("refresh");   // after an app update: the installed command and skill files get the new version
   S.status = await call("status");
   if (S.page === "signin" && S.status.signed_in) S.page = "os";
   if (!S.os) S.os = "mac";

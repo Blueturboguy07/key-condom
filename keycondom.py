@@ -501,6 +501,21 @@ def cmd_integrate(a):
         print("Added the Key Condom skill:\n  " + "\n  ".join(done) + f"\nThe command is {BIN}.\nStart a new agent session.")
 
 
+def cmd_refresh(a):
+    """After an app update: bring the installed command and the skill files up to date. Does nothing if not installed."""
+    done = []
+    if (HOME / "bin" / "keycondom.py").exists() and HERE.resolve() != (HOME / "bin").resolve() and SKILL_SRC.exists():
+        install_command()
+        text = SKILL_SRC.read_text()
+        if WIN:
+            text = text.replace("`~/.local/bin/keycondom`", f"`{BIN}`").replace("Cmd+V", "Ctrl+V")
+        for agent in AGENTS:
+            if skill_path(agent).exists():
+                skill_path(agent).write_text(text)
+                done.append(agent)
+    print(json.dumps({"ok": True, "refreshed": done}))
+
+
 def cmd_onboard(a):
     """The first-run flow in a terminal: sign in, pick the agent, add the skill. Windows uses this; the Mac has the app window too."""
     import publik
@@ -859,6 +874,7 @@ def main():
     s_int.add_argument("--codex", action="store_true")
     s_int.add_argument("--json", action="store_true")
     s_int.set_defaults(fn=cmd_integrate)
+    sub.add_parser("refresh", help="Update the installed command and skill files from this copy").set_defaults(fn=cmd_refresh)
     sub.add_parser("onboard", help="First-run steps in the terminal: sign in, pick the agent, add the skill").set_defaults(fn=cmd_onboard)
     sub.add_parser("login", help="Sign in with publik (a window opens for the person)").set_defaults(fn=cmd_login)
     sub.add_parser("setup", help="build the animation and ask for the Accessibility permission").set_defaults(fn=cmd_setup)
@@ -872,7 +888,7 @@ def main():
     sub.add_parser("wipe", help="delete all keys").set_defaults(fn=cmd_wipe)
 
     a = p.parse_args()
-    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate", "onboard"):
+    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate", "onboard", "refresh", "demo"):
         gate()
     purge_expired()
     a.fn(a)
