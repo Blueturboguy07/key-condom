@@ -2,7 +2,10 @@
 # Build "dist/Key Condom.app": the first-run window plus the command-line tool.
 set -e
 cd "$(dirname "$0")"
-swiftc -O claw.swift -o claw
+# one binary for Apple silicon and Intel
+swiftc -O claw.swift -target arm64-apple-macos12.0 -o claw.arm64
+swiftc -O claw.swift -target x86_64-apple-macos12.0 -o claw.x86_64
+lipo -create claw.arm64 claw.x86_64 -output claw && rm claw.arm64 claw.x86_64
 APP="dist/Key Condom.app"; R="$APP/Contents/Resources"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$R/skills/key-condom"
 cp claw "$APP/Contents/MacOS/KeyCondom"
@@ -18,7 +21,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>com.publik.keycondom</string>
 <key>CFBundleExecutable</key><string>KeyCondom</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleShortVersionString</key><string>0.1.1</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
