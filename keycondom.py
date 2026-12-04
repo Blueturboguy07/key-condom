@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Key Condom: move an API key from A to B. The agent never sees the key.
+
+The key goes from the clipboard (or stdin) into the macOS Keychain.
+Each command prints the name and the length of the key only.
+Standard library only. macOS only.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+SERVICE = "keycondom"
+HOME = Path(os.environ.get("KEYCONDOM_HOME", str(Path.home() / ".keycondom")))
+INDEX = HOME / "index.json"
+DEFAULT_TTL_MIN = 15
+CLIP_CLEAR_S = 30
+CLAW = Path(__file__).resolve().parent / "claw"
+SPOOL = HOME / "claw"
+EDITABLE = ("AXTextField", "AXTextArea", "AXComboBox", "AXSearchField")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def die(msg, code=1):
+    print(f"keycondom: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------- keychain ----------
+
+def kc_get(name):
+    r = subprocess.run(
+        ["security", "find-generic-password", "-s", SERVICE, "-a", name, "-w"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        return base64.b64decode(r.stdout.strip()).decode()
+    except Exception:
+        return None
+
+
+def kc_set(name, secret):
+    # The command goes through stdin. The key never shows in the process list.
+    blob = base64.b64encode(secret.encode()).decode()
+    subprocess.run(
+        ["security", "-i"],
+        input=f"add-generic-password -U -s {SERVICE} -a {name} -w {blob}\n",
+        capture_output=True, text=True)
+    if kc_get(name) != secret:
+        die("the Keychain did not store the key")
+
+
+def kc_del(name):
+    subprocess.run(
+        ["security", "delete-generic-password", "-s", SERVICE, "-a", name],
+        capture_output=True, text=True)
+
+
+# ---------- index (names and times only, no keys) ----------
+
+def load_index():
+    try:
+        return json.loads(INDEX.read_text())
+    except Exception:
+        return {}
+
+
+def save_index(idx):
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = INDEX.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(idx, f)
+    os.replace(tmp, INDEX)
+
+
+def drop(name):
+    kc_del(name)
+    claw_send("drop", name=name)
+    idx = load_index()
+    if idx.pop(name, None) is not None:
+        save_index(idx)
+
+
+def purge_expired():
+    now = time.time()
+    for name, e in list(load_index().items()):
+        if now >= e["created"] + e["ttl"]:
+            drop(name)
+
+
+def need(name):
+    check_name(name)
+    if name not in load_index():
+        die(f'no key with the name "{name}" (it can be expired). Run: keycondom list')
+    secret = kc_get(name)
+    if secret is None:
+        drop(name)
+        die(f'the key "{name}" is not in the Keychain')
+    return secret
+
+
+def check_name(name):
+    if not NAME_RE.match(name):
+        die("a name can contain letters, digits, '_', '.', '-' only (64 maximum)")
+
+
+# ---------- clipboard ----------
+
+def clip_get():
+    return subprocess.run(["pbpaste"], capture_output=True).stdout.decode(errors="replace")
+
+
+def clip_set(text):
+    subprocess.run(["pbcopy"], input=text.encode(), check=True)
+
+
+def spawn(*args):
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), *args],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+# ---------- the claw (overlay + Accessibility helper) ----------
+
+def claw_on():
+    return CLAW.exists() and not os.environ.get("KEYCONDOM_NO_CLAW")
+
+
+def claw_json(*args, timeout=8):
+    """Run the helper and parse its JSON. None if there is no helper or it fails."""
+    if not CLAW.exists():
+        return None
+    try:
+        r = subprocess.run([str(CLAW), *args], capture_output=True, text=True, timeout=timeout)
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+
+def daemon_alive():
+    try:
+        os.kill(int((SPOOL / "pid").read_text().strip()), 0)
+        return True
+    except Exception:
+        return False
+
+
+def claw_send(op, wait=0.0, **kw):
+    """Give a command to the overlay. With `wait`, return True when the claw opens."""
+    if not claw_on():
+        return False
+    alive = daemon_alive()
+    if not alive and op == "drop":
+        return False
+    for d in ("in", "out"):
+        (SPOOL / d).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not alive:
+        for f in list((SPOOL / "in").iterdir()) + list((SPOOL / "out").iterdir()):
+            f.unlink(missing_ok=True)
+    cid = str(time.time_ns())
+    tmp = SPOOL / "in" / f".{cid}.tmp"
+    tmp.write_text(json.dumps({"id": cid, "op": op, **kw}))
+    os.replace(tmp, SPOOL / "in" / f"{cid}.json")
+    if not alive:
+        subprocess.Popen([str(CLAW), "daemon"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    if not wait:
+        return True
+    mark, end = SPOOL / "out" / cid, time.time() + wait
+    while time.time() < end:
+        if mark.exists():
+            mark.unlink(missing_ok=True)
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def ancestors():
+    pids, pid = set(), os.getpid()
+    while pid > 1 and pid not in pids:
+        pids.add(pid)
+        try:
+            pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                                     capture_output=True, text=True).stdout.strip())
+        except ValueError:
+            break
+    return pids
+
+
+def own_app(info):
+    """True if the front app is the app that runs this agent (its terminal)."""
+    return bool(info and info.get("front") and info["front"]["pid"] in ancestors())
+
+
+def spot(info, small=False):
+    """Where the claw goes: the focused element, or the mouse pointer."""
+    if not info:
+        return {}
+    f = info.get("focus")
+    if f and not own_app(info) and (not small or f["w"] <= 500):
+        return {k: f[k] for k in ("x", "y", "w", "h")}
+    m = info.get("mouse") or {}
+    return {"x": m.get("x", 0) - 14, "y": m.get("y", 0) - 14, "w": 28, "h": 28} if m else {}
+
+
+def need_permission(info):
+    if not CLAW.exists():
+        die("the animation helper is not built. Run: keycondom setup")
+    if not info or not info.get("trusted"):
+        die("no Accessibility permission. Run: keycondom setup")
+
+
+# ---------- Sign in with publik ----------
+
+GATE_STATE = HOME / "publik.json"
+GATE_RECHECK_S = 12 * 3600      # ask publik again after this time
+USAGE_EVERY_S = 30 * 60         # one app_opened for each 30 minutes of use
+
+
+def gate_state():
+    try:
+        return json.loads(GATE_STATE.read_text())
+    except Exception:
+        return {}
+
+
+def gate_save(**kw):
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state = {**gate_state(), **kw}
+    fd = os.open(GATE_STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f)
+
+
+def count_use(publik):
+    """publik usage counting, but not one event for each command."""
+    if time.time() - gate_state().get("usage_at", 0) >= USAGE_EVERY_S:
+        gate_save(usage_at=time.time())
+        publik.start_telemetry()
+
+
+def signed_in(publik):
+    """True / False from publik. None = publik is not reachable. Raises RuntimeError with a readable message."""
+    for _ in range(2):
+        try:
+            c = publik.read_credential() or publik.provision()
+            status, w, message = publik.read_wallet(c["key"])
+        except OSError:
+            return None
+        if status == 401:
+            publik._write_credential(None)      # a revoked key: get a new one
+            continue
+        if not w:
+            raise RuntimeError(message or f"publik answered {status}.")
+        return w["claim_state"] == "claimed"
+    return None
+
+
+def gate():
+    """Each command passes here first. A person must be signed in with publik."""
+    import publik
+    if not publik._app_token():
+        return      # a source copy from before the publik listing: there is no app token, thus no gate
+    state = gate_state()
+    if time.time() - state.get("claimed_at", 0) < GATE_RECHECK_S:
+        return count_use(publik)
+    try:
+        ok = signed_in(publik)
+    except RuntimeError as e:
+        die(str(e))
+    if ok is None:
+        if state.get("claimed_at"):
+            return      # signed in before on this computer: it works when publik is not reachable
+        die("publik is not reachable. Check your connection.")
+    if not ok:
+        gate_save(claimed_at=0)
+        die("Sign in with publik first. Run: keycondom login\n"
+            "A sign-in window opens for the person at this computer. Give the command 10 minutes. "
+            "Then run your command again.", 3)
+    gate_save(claimed_at=time.time())
+    count_use(publik)
+
+
+class LoginUI:
+    """The gate of publik.py for `keycondom login`: the command is the click on Sign in with publik."""
+
+    def __init__(self):
+        self.asked = 0
+        if CLAW.exists():
+            self.sign_in = self._window      # the sign-in runs in a window of Key Condom; no browser opens
+
+    def show(self, screen, stop):
+        if screen["id"] == "unreachable":
+            die(screen["body"])
+        self.asked += 1
+        if self.asked > 1 and hasattr(self, "sign_in"):
+            die("The sign-in window closed before the sign-in was complete. Run: keycondom login")
+        print(f'{screen["title"]}\n{screen["body"]}' + (f'\n{screen["note"]}' if screen["note"] else ""), flush=True)
+        if self.asked > 1:          # browser: the link is open, wait for the person
+            stop.wait()
+            return None
+        return "sign_in"
+
+    def _window(self, embed_url):
+        r = subprocess.run([str(CLAW), "signin", embed_url], capture_output=True, text=True)
+        return "done" if r.returncode == 0 else "closed"
+
+    def open_url(self, url):
+        import webbrowser
+        print(f"Open this link if your browser does not open: {url}", flush=True)
+        webbrowser.open(url)
+
+
+def cmd_login(a):
+    import publik
+    if not publik._app_token():
+        die("this copy has no publik app token (publik-app-token.txt). Sign in with publik is off.")
+    gate = publik.ensure_signed_in(LoginUI())
+    gate_save(claimed_at=time.time(), usage_at=time.time())
+    handle = ((gate["wallet"] or {}).get("account") or {}).get("handle")
+    print(f"Signed in to publik{' as @' + handle if handle else ''}. Key Condom is ready.")
+
+
+# ---------- the app: status and "add to my agent" ----------
+
+HERE = Path(__file__).resolve().parent
+SKILL_SRC = HERE / "skills" / "key-condom" / "SKILL.md"
+AGENTS = {"claude": Path.home() / ".claude", "codex": Path.home() / ".codex"}
+BIN = Path.home() / ".local" / "bin" / "keycondom"
+
+
+def skill_path(agent):
+    return AGENTS[agent] / "skills" / "key-condom" / "SKILL.md"
+
+
+def cmd_status(a):
+    """JSON for the app window. No secret is in it."""
+    import publik
+    token = bool(publik._app_token())
+    signed = None
+    if token:
+        if time.time() - gate_state().get("claimed_at", 0) < GATE_RECHECK_S:
+            signed = True
+        else:
+            try:
+                signed = signed_in(publik)
+                if signed:
+                    gate_save(claimed_at=time.time())
+            except RuntimeError:
+                signed = None
+    print(json.dumps({
+        "token": token, "signed_in": signed,
+        "claude": skill_path("claude").exists(), "codex": skill_path("codex").exists(),
+        "claude_found": AGENTS["claude"].exists(), "codex_found": AGENTS["codex"].exists(),
+        "command": BIN.exists(),
+    }))
+
+
+def install_command():
+    """Make `keycondom` a command. A copy inside an app bundle moves to ~/.keycondom/bin first, so the app can move or go."""
+    import shutil
+    src = HERE
+    if ".app/Contents/" in str(HERE):
+        dest = HOME / "bin"
+        dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in ("keycondom.py", "publik.py", "claw", "publik-app-token.txt"):
+            if (HERE / name).exists():
+                shutil.copy2(HERE / name, dest / name)
+        (dest / "skills" / "key-condom").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(SKILL_SRC, dest / "skills" / "key-condom" / "SKILL.md")
+        src = dest
+    target = src / "keycondom.py"
+    os.chmod(target, 0o755)
+    BIN.parent.mkdir(parents=True, exist_ok=True)
+    if BIN.is_symlink() or BIN.exists():
+        if BIN.resolve() == target.resolve():
+            return
+        BIN.unlink()
+    BIN.symlink_to(target)
+
+
+def cmd_integrate(a):
+    """Add Key Condom to Claude Code and/or Codex: the command, and the skill file that tells the agent to use it."""
+    agents = [x for x in ("claude", "codex") if getattr(a, x)]
+    if not agents:
+        die("give --claude, --codex, or the two.")
+    if not SKILL_SRC.exists():
+        die(f"the skill file is not here: {SKILL_SRC}")
+    install_command()
+    text = SKILL_SRC.read_text()
+    done = []
+    for agent in agents:
+        p = skill_path(agent)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        done.append(str(p))
+    if a.json:
+        print(json.dumps({"ok": True, "files": done, "command": str(BIN)}))
+    else:
+        print("Added the Key Condom skill:\n  " + "\n  ".join(done) + f"\nThe command is {BIN}.\nStart a new agent session.")
+
+
+# ---------- commands ----------
+
+def cmd_grab(a):
+    check_name(a.name)
+    info = claw_json("rect") if claw_on() or a.field else None
+    where = None
+    if a.field:
+        need_permission(info)
+        if own_app(info):
+            die("the front app is the terminal of the agent. Bring the app with the key to the front.")
+        hit = claw_json("focus", a.field) if a.field != "focused" else info.get("focus")
+        if not hit or hit.get("ok") is False:
+            die(f'no field matches "{a.field}". Run: keycondom fields')
+        where = {k: hit[k] for k in ("x", "y", "w", "h")}
+        r = subprocess.run([str(CLAW), "value", a.field], capture_output=True, timeout=10)
+        secret = r.stdout.decode(errors="replace").strip()
+        source = "the field"
+    else:
+        secret = (sys.stdin.read() if a.stdin else clip_get()).strip()
+        source = "stdin" if a.stdin else "the clipboard"
+        if not a.stdin:
+            where = spot(info, small=True)
+    if not secret:
+        die(f"{source} is empty")
+    if "\n" in secret and not a.multiline:
+        die(f"{source} holds more than one line. That is not a key. "
+            "Copy the key again, or use --multiline.")
+    if a.prefix and not secret.startswith(a.prefix):
+        die(f'the value does not start with "{a.prefix}". Nothing is stored. Copy the key again.')
+    kc_set(a.name, secret)
+    created = time.time()
+    idx = load_index()
+    idx[a.name] = {"created": created, "ttl": a.ttl * 60, "len": len(secret)}
+    save_index(idx)
+    spawn("_reap", a.name, repr(created), str(a.ttl * 60))
+    msg = f'Stored "{a.name}": {len(secret)} characters. It expires in {a.ttl} min.'
+    claw_send("grab", name=a.name, len=len(secret), **(where or {}))
+    if not a.stdin and not a.field:
+        clip_set("")
+        msg += " The clipboard is clear."
+    if re.search(r"\s", secret):
+        msg += " WARNING: the value contains spaces."
+    print(msg)
+
+
+def cmd_paste(a):
+    secret = need(a.name)
+    info = claw_json("rect") if claw_on() or a.field else None
+    trusted = bool(info and info.get("trusted"))
+    if a.field:
+        need_permission(info)
+        if own_app(info):
+            die("the front app is the terminal of the agent. Bring the target app to the front.")
+        hit = claw_json("focus", a.field)
+        if not hit or not hit.get("ok"):
+            die(f'no field matches "{a.field}". Run: keycondom fields')
+        info = claw_json("rect")
+    focus = (info or {}).get("focus")
+    # Key Condom presses Cmd+V itself only if it is sure that a text field of another app has the focus.
+    auto = trusted and focus and focus.get("editable") and not own_app(info) and not a.manual
+    opened = claw_send("put", wait=4.0, name=a.name, len=len(secret), **spot(info)) if info else False
+    clip_set(secret)
+    if auto:
+        subprocess.run([str(CLAW), "pastekey"], timeout=5)
+        time.sleep(0.35)
+        if sha(clip_get()) == sha(secret):
+            clip_set("")
+        label = focus.get("label") or focus.get("role")
+        msg = f'Pasted "{a.name}" into the field "{label}" of {info["front"]["name"]}. The clipboard is clear.'
+    else:
+        spawn("_clipclear", sha(secret), str(a.clear))
+        why = ""
+        if own_app(info):
+            why = " (The front app is the terminal of the agent.)"
+        elif info and not trusted:
+            why = " (No Accessibility permission: run keycondom setup.)"
+        elif info and not a.manual:
+            why = " (No text field has the focus.)"
+        msg = (f'"{a.name}" is on the clipboard. Press Cmd+V in the target field now. '
+               f"The clipboard clears in {a.clear} s.{why}")
+    if a.burn:
+        drop(a.name)
+        msg += " The stored key is deleted."
+    _ = opened
+    print(msg)
+
+
+def cmd_fields(a):
+    info = claw_json("rect")
+    need_permission(info)
+    if own_app(info):
+        die("the front app is the terminal of the agent. Bring the target app to the front.")
+    fields = (claw_json("fields") or {}).get("fields", [])
+    if not fields:
+        print(f'No text fields found in {info["front"]["name"]}.')
+        return
+    print(f'Text fields in {info["front"]["name"]}:')
+    for i, f in enumerate(fields, 1):
+        secure = " (secure)" if "Secure" in f.get("subrole", "") else ""
+        print(f'{i:>3}  {f["label"] or "(no label)"}{secure}')
+
+
+def cmd_setup(a):
+    src = CLAW.with_suffix(".swift")
+    if not CLAW.exists() or CLAW.stat().st_mtime < src.stat().st_mtime:
+        print("Building the animation...")
+        r = subprocess.run(["swiftc", "-O", str(src), "-o", str(CLAW)], capture_output=True, text=True)
+        if r.returncode != 0:
+            die("the build failed:\n" + r.stderr[-2000:])
+    info = claw_json("trust") or {}
+    if info.get("trusted"):
+        print("Ready. Key Condom has the Accessibility permission.")
+    else:
+        print("macOS shows a request now. Open System Settings > Privacy & Security > Accessibility.\n"
+              "Turn on the app that runs your agent (your terminal or Claude). Then run this command again.")
+
+
+def cmd_demo(a):
+    info = claw_json("rect")
+    if not info:
+        die("the animation helper is not built. Run: keycondom setup")
+    m = info["mouse"]
+    claw_send("grab", name="demo", len=24, x=m["x"] - 90, y=m["y"] - 13, w=180, h=26)
+    time.sleep(a.seconds)
+    m = (claw_json("rect") or info)["mouse"]
+    claw_send("put", wait=6.0, name="demo", len=24, x=m["x"] - 100, y=m["y"] - 16, w=200, h=32)
+    claw_send("drop", name="demo")
+    print("Demo done. No key was read or pasted.")
+
+
+def cmd_write(a):
+    if not VAR_RE.match(a.var):
+        die("the variable name is not valid")
+    secret = need(a.name)
+    value = secret
+    if re.search(r"[\s#'\"\\$`]", secret):
+        value = '"' + re.sub(r'(["\\$`])', r"\\\1", secret) + '"'
+    path = Path(a.file).expanduser()
+    lines = path.read_text().splitlines() if path.exists() else []
+    pat = re.compile(rf"^\s*(export\s+)?{re.escape(a.var)}\s*=")
+    new, done = [], False
+    for line in lines:
+        if pat.match(line):
+            if not done:
+                new.append(f"{a.var}={value}")
+                done = True
+        else:
+            new.append(line)
+    if not done:
+        new.append(f"{a.var}={value}")
+    if path.exists():
+        path.write_text("\n".join(new) + "\n")
+    else:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(new) + "\n")
+    if a.burn:
+        drop(a.name)
+    print(f'{"Updated" if done else "Added"} {a.var} in {path}. Do not read that file.')
+
+
+def cmd_run(a):
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+    if not cmd:
+        die("give a command after '--'")
+    env = os.environ.copy()
+    masks = []
+    for pair in a.env:
+        var, _, name = pair.partition("=")
+        if not VAR_RE.match(var) or not name:
+            die("use -e VAR=name")
+        secret = need(name)
+        env[var] = secret
+        mask = f"[keycondom:{name}]".encode()
+        masks.append((secret.encode(), mask))
+        masks.append((base64.b64encode(secret.encode()), mask))
+    masks.sort(key=lambda m: -len(m[0]))
+    try:
+        p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        die(f"cannot start the command: {e}", 127)
+
+    def pump(src, dst):
+        for line in iter(src.readline, b""):
+            for s, mask in masks:
+                line = line.replace(s, mask)
+            dst.write(line)
+            dst.flush()
+
+    threads = [threading.Thread(target=pump, args=(p.stdout, sys.stdout.buffer)),
+               threading.Thread(target=pump, args=(p.stderr, sys.stderr.buffer))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    sys.exit(p.wait())
+
+
+def cmd_list(a):
+    idx = load_index()
+    if not idx:
+        print("No keys.")
+        return
+    now = time.time()
+    print(f"{'NAME':<24} {'CHARS':>5}  EXPIRES IN")
+    for name, e in sorted(idx.items()):
+        left = max(0, int(e["created"] + e["ttl"] - now))
+        print(f"{name:<24} {e['len']:>5}  {left // 60} min {left % 60} s")
+
+
+def cmd_drop(a):
+    check_name(a.name)
+    drop(a.name)
+    print(f'Deleted "{a.name}".')
+
+
+def cmd_wipe(a):
+    names = list(load_index())
+    for name in names:
+        drop(name)
+    print(f"Deleted {len(names)} key(s).")
+
+
+def internal(argv):
+    if argv[0] == "_reap":
+        name, created, ttl = argv[1], float(argv[2]), float(argv[3])
+        time.sleep(ttl)
+        e = load_index().get(name)
+        if e and abs(e["created"] - created) < 0.001:
+            drop(name)
+    elif argv[0] == "_clipclear":
+        digest, seconds = argv[1], float(argv[2])
+        time.sleep(seconds)
+        if sha(clip_get()) == digest:
+            clip_set("")
+
+
+def main():
+    if sys.platform != "darwin":
+        die("Key Condom runs on macOS only")
+    if len(sys.argv) > 1 and sys.argv[1] in ("_reap", "_clipclear"):
+        return internal(sys.argv[1:])
+
+    p = argparse.ArgumentParser(
+        prog="keycondom",
+        description="Move an API key from A to B. The agent never sees the key.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("grab", help="store the key that is on the clipboard")
+    s.add_argument("name")
+    s.add_argument("--stdin", action="store_true", help="read the key from stdin, not the clipboard")
+    s.add_argument("--field", help='read the key from a field of the front app: a number or label from "keycondom fields", or "focused"')
+    s.add_argument("--prefix", help="refuse the value if it does not start with this text (example: sk-)")
+    s.add_argument("--ttl", type=int, default=DEFAULT_TTL_MIN, help="minutes before the key is deleted (default 15)")
+    s.add_argument("--multiline", action="store_true", help="accept a value with more than one line")
+    s.set_defaults(fn=cmd_grab)
+
+    s = sub.add_parser("paste", help="paste the key into the focused text field of the front app")
+    s.add_argument("name")
+    s.add_argument("--field", help='first give the focus to this field: a number or label from "keycondom fields"')
+    s.add_argument("--manual", action="store_true", help="do not press Cmd+V; only put the key on the clipboard")
+    s.add_argument("--clear", type=int, default=CLIP_CLEAR_S, help="seconds before the clipboard clears (default 30)")
+    s.add_argument("--burn", action="store_true", help="delete the stored key after this use")
+    s.set_defaults(fn=cmd_paste)
+
+    s = sub.add_parser("write", help="write VAR=key into an env file")
+    s.add_argument("name")
+    s.add_argument("--file", required=True)
+    s.add_argument("--var", required=True)
+    s.add_argument("--burn", action="store_true", help="delete the stored key after this use")
+    s.set_defaults(fn=cmd_write)
+
+    s = sub.add_parser("run", help="run a command with the key in an environment variable; the output is masked")
+    s.add_argument("-e", "--env", action="append", default=[], required=True, metavar="VAR=name")
+    s.add_argument("cmd", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_run)
+
+    sub.add_parser("fields", help="list the text fields of the front app (labels only)").set_defaults(fn=cmd_fields)
+    sub.add_parser("status", help="JSON status for the app window").set_defaults(fn=cmd_status)
+    s_int = sub.add_parser("integrate", help="Add Key Condom to Claude Code and/or Codex")
+    s_int.add_argument("--claude", action="store_true")
+    s_int.add_argument("--codex", action="store_true")
+    s_int.add_argument("--json", action="store_true")
+    s_int.set_defaults(fn=cmd_integrate)
+    sub.add_parser("login", help="Sign in with publik (a window opens for the person)").set_defaults(fn=cmd_login)
+    sub.add_parser("setup", help="build the animation and ask for the Accessibility permission").set_defaults(fn=cmd_setup)
+    s = sub.add_parser("demo", help="show the animation: it wraps a fake key at the pointer and puts it in at the pointer")
+    s.add_argument("--seconds", type=float, default=6.0, help="time to move the pointer between grab and drop")
+    s.set_defaults(fn=cmd_demo)
+    sub.add_parser("list", help="show names, lengths and expiry times").set_defaults(fn=cmd_list)
+    s = sub.add_parser("drop", help="delete one key")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_drop)
+    sub.add_parser("wipe", help="delete all keys").set_defaults(fn=cmd_wipe)
+
+    a = p.parse_args()
+    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate"):
+        gate()
+    purge_expired()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+{
+  "name": "key-condom",
+  "owner": { "name": "publik" },
+  "plugins": [
+    { "name": "key-condom", "source": "./", "description": "Move an API key for an agent. The agent never sees the key." }
+  ]
+}

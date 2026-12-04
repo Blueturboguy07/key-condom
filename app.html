@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Key Condom</title>
+<style>
+:root{--red:#c8202f;--ink:#1a1a1d;--mute:#6b6b73;--line:#e4e4e8;--bg:#f6f5f2;--ok:#1f8a4c}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;color:var(--ink);background:var(--bg);-webkit-user-select:none;user-select:none}
+main{max-width:560px;margin:0 auto;padding:26px 28px 30px}
+h1{font-size:26px;margin:0 0 2px;letter-spacing:-.02em}
+h2{font-size:19px;margin:0 0 6px}
+.tag{color:var(--mute);margin:0 0 16px}
+.safe{background:#fff;border:1px solid var(--line);border-left:4px solid var(--red);border-radius:10px;padding:12px 14px;margin-bottom:18px}
+.safe b{display:block;margin-bottom:4px}
+.safe ul{margin:0;padding-left:18px;color:#34343a;font-size:13.5px}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px}
+.dots{display:flex;gap:6px;margin:0 0 12px}
+.dots i{width:26px;height:4px;border-radius:2px;background:var(--line)}
+.dots i.on{background:var(--red)}
+button{font:inherit;font-weight:600;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--ink);padding:10px 16px;cursor:pointer}
+button.main{background:var(--red);border-color:var(--red);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+.pick{display:flex;gap:10px;margin:12px 0 4px}
+.pick button{flex:1;padding:16px 10px}
+.pick button.sel{border-color:var(--red);box-shadow:0 0 0 2px var(--red) inset}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:16px}
+.note{color:var(--mute);font-size:13px;margin:8px 0 0}
+.err{color:var(--red);font-size:13px;margin:8px 0 0}
+.ok{color:var(--ok);font-weight:600}
+ol{margin:8px 0 0;padding-left:20px}
+ol li{margin:5px 0}
+h3{font-size:15px;margin:16px 0 0}
+code{font:12.5px ui-monospace,Menlo,monospace;background:#f0eff0;border-radius:5px;padding:1px 5px;-webkit-user-select:text;user-select:text}
+</style></head><body><main>
+<h1>Key Condom</h1>
+<p class="tag">Your agent moves an API key. Your agent never sees the key.</p>
+<div class="safe"><b>Your keys do not leave this Mac.</b>
+<ul>
+<li>Key Condom sends no key to publik, to us, or to any server.</li>
+<li>A key stays in the macOS Keychain and deletes itself after 15 minutes.</li>
+<li>publik gets only your sign-in and a count that you used the app: app name, version and system.</li>
+</ul></div>
+<div class="card"><div class="dots" id="dots"></div><div id="step"></div></div>
+</main>
+<script>
+const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kc;
+const waiting = {}; let seq = 0;
+window.__reply = (id, text) => { const f = waiting[id]; delete waiting[id]; if (f) f(JSON.parse(text)); };
+const test = new URLSearchParams(location.search);
+function call(op, args) {
+  if (!native) {   // a plain browser: test data only
+    const s = {token: true, signed_in: test.get("in") === "1", claude: false, codex: false, claude_found: true, codex_found: true};
+    return Promise.resolve(op === "status" ? s : {ok: true, files: ["~/.claude/skills/key-condom/SKILL.md"]});
+  }
+  return new Promise(done => { const id = ++seq; waiting[id] = done; native.postMessage({id, op, args: args || []}); });
+}
+const S = {page: test.get("page") || "signin", os: test.get("os") || null, agent: test.get("agent") || null, status: {}, busy: false, error: "", added: test.get("added") === "1"};
+const $ = h => { document.getElementById("step").innerHTML = h; };
+const pages = ["signin", "os", "agent", "steps"];
+function go(page) { S.page = page; S.error = ""; draw(); }
+function agents() { return S.agent === "both" ? ["claude", "codex"] : [S.agent]; }
+const NAME = {claude: "Claude Code", codex: "Codex"};
+const DIR = {claude: "~/.claude/skills/key-condom/SKILL.md", codex: "~/.codex/skills/key-condom/SKILL.md"};
+
+async function signIn() {
+  S.busy = true; S.error = ""; draw();
+  const r = await call("login");
+  S.status = await call("status"); S.busy = false;
+  if (S.status.signed_in) return go("os");
+  S.error = (r && r.error) || "The sign-in is not complete. Try again."; draw();
+}
+async function add() {
+  S.busy = true; S.error = ""; draw();
+  const r = await call("integrate", agents().map(a => "--" + a));
+  S.busy = false;
+  if (r && r.ok) S.added = true; else S.error = (r && r.error) || "Key Condom could not add the skill file.";
+  draw();
+}
+function draw() {
+  const at = pages.indexOf(S.page);
+  document.getElementById("dots").innerHTML = pages.map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("");
+  const err = S.error ? `<p class="err">${S.error}</p>` : "";
+  if (S.page === "signin") {
+    if (S.status.token === false) return $(`<h2>Sign in with publik</h2><p>This copy has no publik app token. The sign-in is off.</p><div class="row"><span></span><button class="main" onclick="go('os')">Continue</button></div>`);
+    return $(`<h2>Sign in with publik</h2><p>Key Condom uses your publik account. It is free and it uses no AI. Click the button and sign in. No browser opens.</p>
+      <div class="row"><span class="note">${S.busy ? "The sign-in window is open." : ""}</span><button class="main" ${S.busy ? "disabled" : ""} onclick="signIn()">Sign in with publik</button></div>${err}`);
+  }
+  if (S.page === "os") return $(`<h2>Which computer does your agent run on?</h2>
+      <div class="pick"><button class="${S.os === "mac" ? "sel" : ""}" onclick="S.os='mac';draw()">Mac</button><button class="${S.os === "windows" ? "sel" : ""}" onclick="S.os='windows';draw()">Windows</button></div>
+      ${S.os === "windows" ? `<p class="err">Key Condom works on a Mac only at this time. It uses the macOS Keychain. There is no Windows version yet.</p>` : ""}
+      <div class="row"><span></span><button class="main" ${S.os === "mac" ? "" : "disabled"} onclick="go('agent')">Continue</button></div>`);
+  if (S.page === "agent") return $(`<h2>Which agent do you use?</h2>
+      <div class="pick">${["claude", "codex", "both"].map(a => `<button class="${S.agent === a ? "sel" : ""}" onclick="S.agent='${a}';S.added=false;draw()">${a === "both" ? "Both" : NAME[a]}</button>`).join("")}</div>
+      <div class="row"><button onclick="go('os')">Back</button><button class="main" ${S.agent ? "" : "disabled"} onclick="go('steps')">Continue</button></div>`);
+  const list = agents(), both = list.length > 1;
+  const names = list.map(a => NAME[a]).join(" and ");
+  const top = S.added
+    ? `<p class="ok">Done. Key Condom is in ${names}.</p>`
+    : `<p>Click the button. Key Condom adds one skill file for ${both ? "each agent" : "your agent"}. The skill file tells the agent when and how to use Key Condom.</p>
+       <div class="row"><button onclick="go('agent')">Back</button><button class="main" ${S.busy ? "disabled" : ""} onclick="add()">Add to ${names}</button></div>${err}`;
+  const per = list.map(a => `<h3>${NAME[a]}</h3><ol>
+      <li>${S.added ? "Key Condom wrote" : "Key Condom writes"} the skill file <code>${DIR[a]}</code>.</li>
+      <li>Start a new ${NAME[a]} session. An open session does not see the new skill.</li>
+      <li>Give the agent a task that needs a key. Example: <code>Copy my API key from this page into the .env file with Key Condom.</code></li>
+      <li>macOS asks for the Accessibility permission the first time. Allow it for the app that runs ${NAME[a]}${a === "claude" ? " (your terminal or the Claude app)" : " (your terminal or the Codex app)"}.</li>
+    </ol>`).join("");
+  $(`<h2>Add Key Condom to ${names}</h2>${top}${per}
+     ${S.added ? `<div class="row"><button onclick="call('demo')">Show the animation</button><button class="main" onclick="call('quit')">Close</button></div><p class="note">The demo uses a fake key. You can close this window. The command <code>keycondom</code> stays.</p>` : ""}`);
+}
+(async () => {
+  S.status = await call("status");
+  if (S.page === "signin" && S.status.signed_in) S.page = "os";
+  if (!S.os) S.os = "mac";
+  draw();
+})();
+</script></body></html>

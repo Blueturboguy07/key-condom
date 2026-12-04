@@ -1,0 +1,6 @@
+{
+  "name": "key-condom",
+  "description": "Move an API key between a web page, a .env file and a shell command. The agent never sees the key.",
+  "version": "0.1.0",
+  "author": { "name": "publik" }
+}
