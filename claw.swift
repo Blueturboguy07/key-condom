@@ -1119,7 +1119,11 @@ func findFields(_ app: AXUIElement) -> [(AXUIElement, [String: Any])] {
         wakeWebTree(app)
         found = walk()
         var tries = 0
-        while webAreas > 0 && webLive == 0 && tries < 8 { usleep(350_000); found = walk(); tries += 1 }
+        // first time for this app: wait for a page tree for 4 s at most; later only if an empty page is in view
+        while webLive == 0 && (webAreas > 0 || !woke) && tries < 11 { usleep(350_000); found = walk(); tries += 1 }
+        if ProcessInfo.processInfo.environment["KEYCONDOM_DEBUG"] != nil {
+            FileHandle.standardError.write("claw: web areas \(webAreas), with content \(webLive), tries \(tries), fields \(found.count)\n".data(using: .utf8)!)
+        }
         if webLive > 0 { usleep(300_000); found = walk() }       // the tree can still grow for a moment
         try? FileManager.default.createDirectory(at: mark.deletingLastPathComponent(), withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: mark.path, contents: nil)
