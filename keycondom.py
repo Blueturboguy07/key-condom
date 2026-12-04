@@ -585,6 +585,16 @@ def arrived(sel, secret):
     return secret in r.stdout.decode("utf-8", errors="replace")
 
 
+def arrived_soon(sel, secret, seconds=2.0):
+    """An app can take a moment to show a paste. Say False only after `seconds`; a second paste would double the key."""
+    end = time.time() + seconds
+    while True:
+        ok = arrived(sel, secret)
+        if ok is not False or time.time() >= end:
+            return ok
+        time.sleep(0.25)
+
+
 def cmd_paste(a):
     secret = need(a.name)
     info = claw_json("rect") if claw_on() or a.field else None
@@ -606,7 +616,7 @@ def cmd_paste(a):
         sel = a.field or "focused"
         subprocess.run([str(CLAW), "pastekey"], timeout=5, **QUIET)
         time.sleep(0.35)
-        ok = arrived(sel, secret)
+        ok = arrived_soon(sel, secret)
         if ok is False:     # the paste key went to a different place: give the field the focus again, one more time
             if a.field:
                 claw_json("focus", a.field)
@@ -614,7 +624,7 @@ def cmd_paste(a):
             clip_set(secret)
             subprocess.run([str(CLAW), "pastekey"], timeout=5, **QUIET)
             time.sleep(0.5)
-            ok = arrived(sel, secret)
+            ok = arrived_soon(sel, secret)
         if sha(clip_get()) == sha(secret):
             clip_set("")
         label = focus.get("label") or focus.get("role")
