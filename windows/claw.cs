@@ -1,0 +1,2433 @@
+// Key Condom for Windows: the port of claw.swift (the macOS helper). Same commands, same JSON.
+// A clear plastic condom hovers on the screen. It takes a key, rolls down over it, shakes it,
+// carries it to a field and goes into the field with the key. The overlay gets the length of
+// the key only and draws random characters: it never sees the key.
+//
+// Build: windows\build.cmd (the C# 5 compiler of the .NET Framework, on each Windows).
+//
+// Modes:
+//   claw daemon            the overlay; takes commands from %USERPROFILE%\.keycondom\claw\in
+//   claw rect              JSON: front app, mouse, focused element
+//   claw fields            JSON: text fields of the front window (labels only, never values)
+//   claw focus <sel>       give the focus to a field (index or part of the label)
+//   claw value <sel>       write the value of a field to stdout (for keycondom only)
+//   claw pastekey          press Ctrl+V
+//   claw trust             {"trusted": true}: Windows needs no permission
+//   claw clipget           write the clipboard text to stdout (UTF-8)
+//   claw clipset           put stdin (UTF-8) on the clipboard, not in the clipboard history
+//   claw clipclear         clear the clipboard
+//   claw ancestors <pid>   JSON: the pid and the pids of all its parents
+//   claw frames <dir>      draw test sheets to PNG files, no window
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Forms;
+
+namespace KeyCondom
+{
+    // ------------------------------------------------------------ maths
+
+    struct P
+    {
+        public double X, Y;
+        public P(double x, double y) { X = x; Y = y; }
+    }
+
+    struct R
+    {
+        public double X, Y, W, H;
+        public R(double x, double y, double w, double h) { X = x; Y = y; W = w; H = h; }
+        public double MinX { get { return X; } }
+        public double MinY { get { return Y; } }
+        public double MaxX { get { return X + W; } }
+        public double MaxY { get { return Y + H; } }
+        public double MidX { get { return X + W / 2; } }
+        public double MidY { get { return Y + H / 2; } }
+        public R Inset(double dx, double dy) { return new R(X + dx, Y + dy, W - 2 * dx, H - 2 * dy); }
+    }
+
+    static class M
+    {
+        public static double Clamp(double v, double a, double b) { return Math.Min(Math.Max(v, a), b); }
+        public static double Lerp(double a, double b, double t) { return a + (b - a) * t; }
+        public static double Hypot(double x, double y) { return Math.Sqrt(x * x + y * y); }
+        public static double SS(double a, double b, double x)
+        {
+            double k = Math.Min(Math.Max((x - a) / (b - a), 0), 1);
+            return k * k * (3 - 2 * k);
+        }
+        public static Func<double, double> BezierEase(double x1, double y1, double x2, double y2)
+        {
+            return delegate(double x)
+            {
+                if (x <= 0) return 0;
+                if (x >= 1) return 1;
+                double lo = 0, hi = 1, t = x;
+                for (int i = 0; i < 24; i++)
+                {
+                    t = (lo + hi) / 2;
+                    double bx = 3 * (1 - t) * (1 - t) * t * x1 + 3 * (1 - t) * t * t * x2 + t * t * t;
+                    if (bx < x) lo = t; else hi = t;
+                }
+                return 3 * (1 - t) * (1 - t) * t * y1 + 3 * (1 - t) * t * t * y2 + t * t * t;
+            };
+        }
+        public static readonly Func<double, double> FlightEase = BezierEase(0.45, 0, 0.2, 1);
+        public static readonly Func<double, double> OpenEase = BezierEase(0.22, 1.12, 0.36, 1);
+    }
+
+    class Spring
+    {
+        public double x, v, to;
+        readonly double k, c;
+        public Spring(double x, double k, double c) { this.x = x; to = x; this.k = k; this.c = c; }
+        public void Step(double dt) { v += (k * (to - x) - c * v) * dt; x += v * dt; }
+    }
+
+    class Gesture
+    {
+        public readonly double dur;
+        readonly double[] at;
+        readonly Dictionary<string, double>[] keys;
+        public Gesture(double dur, double[] at, Dictionary<string, double>[] keys) { this.dur = dur; this.at = at; this.keys = keys; }
+        static double Get(Dictionary<string, double> d, string p) { double v; return d.TryGetValue(p, out v) ? v : 0; }
+        public double Value(double u, string p)
+        {
+            for (int i = 1; i < at.Length; i++)
+            {
+                if (u > at[i]) continue;
+                double k = (u - at[i - 1]) / Math.Max(at[i] - at[i - 1], 1e-6);
+                k = k * k * (3 - 2 * k);
+                return M.Lerp(Get(keys[i - 1], p), Get(keys[i], p), k);
+            }
+            return 0;
+        }
+        static Dictionary<string, double> K() { return new Dictionary<string, double>(); }
+        static Dictionary<string, double> K(string a, double av) { Dictionary<string, double> d = K(); d[a] = av; return d; }
+        static Dictionary<string, double> K(string a, double av, string b, double bv) { Dictionary<string, double> d = K(a, av); d[b] = bv; return d; }
+        public static readonly Dictionary<string, Gesture> All = new Dictionary<string, Gesture>
+        {
+            { "arrive", new Gesture(0.30, new double[] { 0, 0.18, 0.44, 1 }, new[] { K(), K("squash", 0.06), K("squash", -0.03), K() }) },
+            { "gulp", new Gesture(0.62, new double[] { 0, 0.15, 0.36, 0.65, 1 }, new[] { K(), K("scale", 0.10, "squash", 0.08), K("scale", -0.10, "squash", -0.06), K("scale", 0.03), K() }) },
+            { "done", new Gesture(0.56, new double[] { 0, 0.22, 0.48, 1 }, new[] { K(), K("scale", 0.06, "squash", -0.06), K("squash", 0.055), K() }) },
+            { "wake", new Gesture(0.82, new double[] { 0, 0.28, 0.52, 1 }, new[] { K("scale", -0.05), K("scale", 0.075, "squash", -0.07), K("squash", 0.035), K() }) },
+        };
+    }
+
+    /// One piece of the script: begin() gives the time, tick(u) runs with u from 0 to 1, end() runs at the end.
+    class Beat
+    {
+        public Func<double> Begin;
+        public Action<double> Tick;
+        public Action End;
+        public Beat(Func<double> begin, Action<double> tick = null, Action end = null) { Begin = begin; Tick = tick; End = end; }
+    }
+
+    /// One character of the load. The characters are random: the overlay never gets the real key.
+    class Glyph
+    {
+        public GraphicsPath outline;          // the character, its middle at the origin, the baseline at y = 2.4
+        public P p, v;                        // screen place when it is free, place in the film when it is inside
+        public double rot;
+        public P slot; public double slotRot;
+        public P from, to;
+        public double fromScale = 1;
+        public double delay, t0;
+        public double alpha = 1, scale = 1;
+        public bool free, landed;
+        public Glyph(GraphicsPath outline) { this.outline = outline; }
+    }
+
+    static class Glyphs
+    {
+        static readonly Dictionary<string, GraphicsPath> cache = new Dictionary<string, GraphicsPath>();
+        static FontFamily family;
+        /// The outline of a character in a bold monospace font of size 6.8 (as Menlo-Bold 6.8 on the Mac).
+        public static GraphicsPath Outline(string ch)
+        {
+            GraphicsPath p;
+            if (cache.TryGetValue(ch, out p)) return p;
+            if (family == null)
+            {
+                try { family = new FontFamily("Consolas"); }
+                catch (ArgumentException) { family = FontFamily.GenericMonospace; }
+            }
+            FontStyle style = family.IsStyleAvailable(FontStyle.Bold) ? FontStyle.Bold : FontStyle.Regular;
+            const float size = 6.8f;
+            p = new GraphicsPath();
+            p.AddString(ch, family, (int)style, size, new PointF(0, 0), StringFormat.GenericTypographic);
+            float ascent = size * family.GetCellAscent(style) / family.GetEmHeight(style);
+            RectangleF b = p.GetBounds();
+            float cx = b.Width > 0 ? b.X + b.Width / 2 : 0;
+            using (Matrix m = new Matrix()) { m.Translate(-cx, 2.4f - ascent); p.Transform(m); }
+            cache[ch] = p;
+            return p;
+        }
+    }
+
+    // ------------------------------------------------------------ drawing (GDI+, origin top left, y down)
+
+    /// A thin layer over GDI+ with the calls of CoreGraphics that claw.swift uses.
+    class G
+    {
+        public readonly Graphics g;
+        public double alpha = 1;               // as CGContext.setAlpha: each color is multiplied by it
+        readonly int surfW, surfH;
+        readonly Stack<GraphicsState> states = new Stack<GraphicsState>();
+        readonly Stack<double> alphas = new Stack<double>();
+
+        public G(Graphics g, int w, int h)
+        {
+            this.g = g; surfW = w; surfH = h;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingQuality = CompositingQuality.Default;
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        }
+
+        public static float F(double v) { return (float)v; }
+        public static PointF Pt(double x, double y) { return new PointF((float)x, (float)y); }
+        public static PointF Pt(P p) { return new PointF((float)p.X, (float)p.Y); }
+
+        public void Save() { states.Push(g.Save()); alphas.Push(alpha); }
+        public void Restore() { g.Restore(states.Pop()); alpha = alphas.Pop(); }
+        public void Translate(double x, double y) { g.TranslateTransform(F(x), F(y)); }
+        public void Rotate(double r) { g.RotateTransform(F(r * 180.0 / Math.PI)); }
+        public void Scale(double x, double y) { g.ScaleTransform(F(x), F(y)); }
+
+        public Color C(double r, double gg, double b) { return C(r, gg, b, 1); }
+        public Color C(double r, double gg, double b, double a)
+        {
+            int A = (int)Math.Round(M.Clamp(a * alpha, 0, 1) * 255);
+            return Color.FromArgb(A, (int)r, (int)gg, (int)b);
+        }
+
+        public double DevScale()
+        {
+            float[] e;
+            using (Matrix m = g.Transform) e = m.Elements;
+            return Math.Sqrt(Math.Abs(e[0] * e[3] - e[1] * e[2]));
+        }
+
+        // ---- paths
+        public static GraphicsPath Line(double x0, double y0, double x1, double y1)
+        {
+            GraphicsPath p = new GraphicsPath();
+            p.AddLine(F(x0), F(y0), F(x1), F(y1));
+            return p;
+        }
+        public static void AddQuad(GraphicsPath p, P a, P c, P b)
+        {
+            p.AddBezier(Pt(a), Pt(a.X + (c.X - a.X) * 2 / 3, a.Y + (c.Y - a.Y) * 2 / 3),
+                        Pt(b.X + (c.X - b.X) * 2 / 3, b.Y + (c.Y - b.Y) * 2 / 3), Pt(b));
+        }
+        public static GraphicsPath Quad(P a, P c, P b) { GraphicsPath p = new GraphicsPath(); AddQuad(p, a, c, b); return p; }
+        public static GraphicsPath RoundRect(double x, double y, double w, double h, double r)
+        {
+            GraphicsPath p = new GraphicsPath();
+            r = Math.Min(r, Math.Min(w, h) / 2);
+            if (r <= 0.01) { p.AddRectangle(new RectangleF(F(x), F(y), F(w), F(h))); return p; }
+            float d = F(2 * r);
+            p.AddArc(F(x), F(y), d, d, 180, 90);
+            p.AddArc(F(x + w) - d, F(y), d, d, 270, 90);
+            p.AddArc(F(x + w) - d, F(y + h) - d, d, d, 0, 90);
+            p.AddArc(F(x), F(y + h) - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+        public static GraphicsPath Polygon(PointF[] pts) { GraphicsPath p = new GraphicsPath(); p.AddPolygon(pts); return p; }
+
+        // ---- paint
+        public static Pen MakePen(Color c, double w, bool round)
+        {
+            Pen pen = new Pen(c, F(w));
+            if (round) { pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round; }
+            return pen;
+        }
+        public void Fill(GraphicsPath p, Color c) { if (c.A == 0) return; using (SolidBrush b = new SolidBrush(c)) g.FillPath(b, p); }
+        public void FillRect(double x, double y, double w, double h, Color c)
+        {
+            using (SolidBrush b = new SolidBrush(c)) g.FillRectangle(b, F(x), F(y), F(w), F(h));
+        }
+        public void FillEllipse(double x, double y, double w, double h, Color c)
+        {
+            using (SolidBrush b = new SolidBrush(c)) g.FillEllipse(b, F(x), F(y), F(w), F(h));
+        }
+        /// Punch a clear hole (CoreGraphics blend mode .clear).
+        public void ClearEllipse(double x, double y, double w, double h)
+        {
+            CompositingMode old = g.CompositingMode;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            using (SolidBrush b = new SolidBrush(Color.Transparent)) g.FillEllipse(b, F(x), F(y), F(w), F(h));
+            g.CompositingMode = old;
+        }
+        public void Stroke(GraphicsPath p, Color c, double w, bool round)
+        {
+            if (c.A == 0) return;
+            using (Pen pen = MakePen(c, w, round)) g.DrawPath(pen, p);
+        }
+        /// A dashed line; the dash lengths are in user units as in CoreGraphics (GDI+ counts them in pen widths).
+        public void StrokeDash(GraphicsPath p, Color c, double w, double on, double off)
+        {
+            if (c.A == 0) return;
+            using (Pen pen = new Pen(c, F(w)))
+            {
+                pen.DashCap = DashCap.Flat;
+                pen.DashPattern = new float[] { F(on / w), F(off / w) };
+                g.DrawPath(pen, p);
+            }
+        }
+        public void Clip(GraphicsPath p) { g.SetClip(p, CombineMode.Intersect); }
+        public void ClipRect(double x, double y, double w, double h)
+        {
+            g.IntersectClip(new RectangleF(F(x), F(y), F(Math.Max(w, 0)), F(Math.Max(h, 0))));
+        }
+
+        /// A linear gradient in `path`, with the end colors past the ends (as drawsBefore/AfterLocation).
+        public void FillLinear(GraphicsPath path, double x0, double y0, double x1, double y1, double[] pos, Color[] cols)
+        {
+            double dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy;
+            if (l2 < 1e-9) return;
+            RectangleF b = path.GetBounds();
+            double tmin = 0, tmax = 1;
+            PointF[] cs = { new PointF(b.Left, b.Top), new PointF(b.Right, b.Top), new PointF(b.Left, b.Bottom), new PointF(b.Right, b.Bottom) };
+            foreach (PointF c in cs)
+            {
+                double tt = ((c.X - x0) * dx + (c.Y - y0) * dy) / l2;
+                tmin = Math.Min(tmin, tt); tmax = Math.Max(tmax, tt);
+            }
+            tmin -= 0.01; tmax += 0.01;
+            double span = tmax - tmin;
+            List<float> ps = new List<float>(); List<Color> cl = new List<Color>();
+            ps.Add(0); cl.Add(cols[0]);
+            for (int i = 0; i < pos.Length; i++) { ps.Add(F((pos[i] - tmin) / span)); cl.Add(cols[i]); }
+            ps.Add(1); cl.Add(cols[cols.Length - 1]);
+            PointF s = Pt(x0 + dx * tmin, y0 + dy * tmin), e = Pt(x0 + dx * tmax, y0 + dy * tmax);
+            using (LinearGradientBrush br = new LinearGradientBrush(s, e, cols[0], cols[cols.Length - 1]))
+            {
+                ColorBlend blend = new ColorBlend(ps.Count);
+                blend.Colors = cl.ToArray();
+                blend.Positions = ps.ToArray();
+                br.InterpolationColors = blend;
+                br.WrapMode = WrapMode.TileFlipXY;
+                g.FillPath(br, path);
+            }
+        }
+
+        /// A soft shadow under `p`. As in CoreGraphics the offset and the blur are in device pixels.
+        public void Shadow(GraphicsPath p, double dx, double dy, double blur, Color c)
+        {
+            if (c.A == 0) return;
+            float[] e;
+            using (Matrix m = g.Transform) e = m.Elements;
+            double det = e[0] * e[3] - e[1] * e[2];
+            if (Math.Abs(det) < 1e-9) return;
+            double lx = (dx * e[3] - dy * e[2]) / det, ly = (dy * e[0] - dx * e[1]) / det;
+            double bl = blur / Math.Sqrt(Math.Abs(det));
+            GraphicsState s = g.Save();
+            g.TranslateTransform(F(lx), F(ly));
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(c.A / 2, c))) g.FillPath(b, p);
+            for (int i = 4; i >= 1; i--)
+            {
+                using (Pen pen = new Pen(Color.FromArgb(Math.Max(1, c.A / 8), c), F(bl * i / 2)))
+                {
+                    pen.LineJoin = LineJoin.Round;
+                    g.DrawPath(pen, p);
+                }
+            }
+            g.Restore(s);
+        }
+
+        /// A soft glow round a line (a shadow with no offset under a stroke). The blur is in device pixels.
+        public void Glow(GraphicsPath p, double width, double blur, Color c, bool round)
+        {
+            if (c.A == 0) return;
+            double s = DevScale();
+            if (s < 1e-9) return;
+            double bl = blur / s;
+            for (int i = 3; i >= 1; i--)
+                using (Pen pen = MakePen(Color.FromArgb(Math.Max(1, c.A / 5), c), width + bl * i * 0.7, round)) g.DrawPath(pen, p);
+        }
+
+        /// A transparency layer: `draw` paints into its own bitmap, then the bitmap goes on with the alpha `a`.
+        /// (x, y, w, h) is a box in user units that holds all of the drawing.
+        public void Layer(double a, double x, double y, double w, double h, Action<G> draw)
+        {
+            if (a >= 0.999 && alpha >= 0.999) { draw(this); return; }
+            if (a * alpha <= 0.002) return;
+            PointF[] pts = { Pt(x, y), Pt(x + w, y), Pt(x, y + h), Pt(x + w, y + h) };
+            using (Matrix m = g.Transform) m.TransformPoints(pts);
+            float minx = float.MaxValue, miny = float.MaxValue, maxx = float.MinValue, maxy = float.MinValue;
+            foreach (PointF q in pts) { minx = Math.Min(minx, q.X); miny = Math.Min(miny, q.Y); maxx = Math.Max(maxx, q.X); maxy = Math.Max(maxy, q.Y); }
+            int bx = (int)Math.Floor(Math.Max(minx, 0)), by = (int)Math.Floor(Math.Max(miny, 0));
+            int ex = (int)Math.Ceiling(Math.Min(maxx, surfW)), ey = (int)Math.Ceiling(Math.Min(maxy, surfH));
+            int bw = ex - bx, bh = ey - by;
+            if (bw <= 0 || bh <= 0) return;
+            using (Bitmap bmp = new Bitmap(bw, bh, PixelFormat.Format32bppPArgb))
+            using (Graphics lg = Graphics.FromImage(bmp))
+            {
+                G sub = new G(lg, bw, bh);
+                using (Matrix mm = g.Transform) { mm.Translate(-bx, -by, MatrixOrder.Append); lg.Transform = mm; }
+                draw(sub);
+                lg.Flush(FlushIntention.Sync);
+                GraphicsState s = g.Save();
+                g.ResetTransform();
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                ColorMatrix cm = new ColorMatrix();
+                cm.Matrix33 = F(a * alpha);
+                using (ImageAttributes ia = new ImageAttributes())
+                {
+                    ia.SetColorMatrix(cm);
+                    g.DrawImage(bmp, new Rectangle(bx, by, bw, bh), 0, 0, bw, bh, GraphicsUnit.Pixel, ia);
+                }
+                g.Restore(s);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ the condom
+
+    class Sim
+    {
+        public static double Z = 1.5;   // size on the screen
+        public static double D = 1;     // screen pixels for one point (the DPI scale of the screen)
+
+        public double t;
+        public P home, pos, prev;
+        public Spring roll = new Spring(0, 70, 13);       // 0 = rolled up, 1 = over the whole key
+        public Spring scale = new Spring(1, 260, 28);
+        public Spring squash = new Spring(0, 220, 10);    // rubber: it jiggles after a move
+        public Spring lean = new Spring(0, 180, 24);
+        public Spring swing = new Spring(0, 85, 8.5);     // the key inside moves late
+        public Spring bend = new Spring(0, 60, 4.5);      // the whole film flops to the side
+        public Spring bend2 = new Spring(0, 110, 6);      // and makes an S shape
+        public Spring alpha = new Spring(0, 120, 21);
+        public Spring hover = new Spring(1, 60, 13);
+        public Spring tilt = new Spring(0, 200, 22);      // -pi/2 = it lies on its side, the open end to the right
+        public Spring stretch = new Spring(0, 520, 20);   // extra length when it is pulled over a row of characters
+        public double evert;                              // 0 = normal, 1 = turned inside out through its own rim
+        public double flutter;                            // phase of the wrinkles in the film
+        public double act;                                // how much the film is moved at this time
+
+        /// The load: characters cut from the source, on the way in, in the film, on the way out.
+        public enum Load { None, Source, Swallow, Gather, Bag, Pour }
+        public Load load = Load.None;
+        public double loadT;
+        public List<Glyph> glyphs = new List<Glyph>();
+        public int landed;
+        public double jumble;
+        public ulong seed = 88172645463325252UL;
+        public R? cut;                                    // the place the characters are cut from
+        public double cutT;
+        public double? cutOut;
+        public HashSet<string> held = new HashSet<string>();
+        public double? trashT;                            // the bin at the end
+        public double? trashShut;
+        public double spin;
+
+        public R? field;
+        public double fieldT;
+        public double? fieldOut;
+        public bool fieldDone;
+        public double? clipY;
+        public double? shakeT;
+        public double shakeRot, shakeX, shakeY;
+        Gesture gesture; double gestureT;
+        public double? pouchT;                            // the foil pouch that the condom comes out of
+
+        public List<Beat> steps = new List<Beat>();
+        bool stepBegun;
+        double stepStart, stepDur;
+        public bool done;
+        public Action<string> onContact = delegate { };
+
+        bool snapping;
+        double thinNow = 1;                               // rubber gets thin when it is pulled long
+
+        public Sim(P home) { this.home = home; pos = home; prev = home; }
+
+        public bool Wide
+        {
+            get
+            {
+                return pouchT.HasValue || trashT.HasValue || cut.HasValue || load == Load.Source || load == Load.Swallow
+                    || load == Load.Gather || load == Load.Pour || Math.Abs(stretch.x) > 0.5;
+            }
+        }
+        public bool Busy { get { return Wide || steps.Count > 0 || gesture != null || field.HasValue || act > 0.05 || Math.Abs(bend.v) > 1; } }
+
+        // ---- script pieces
+
+        void Play(string name) { Gesture ge; if (Gesture.All.TryGetValue(name, out ge)) { gesture = ge; gestureT = t; } }
+        void Appear()
+        {
+            done = false;
+            if (alpha.to == 0) { alpha.to = 1; pos = home; prev = home; Play("wake"); }
+        }
+        double Rnd()
+        {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            return (double)(seed % 100000) / 100000;
+        }
+        /// Place number `i` of `n` in the film: three columns, so that the characters do not hide each other.
+        P Cell(int i, int n)
+        {
+            double rows = (n + 2) / 3, col = i % 3, row = i / 3;
+            double x = (col - 1) * 5.6 + (Rnd() - 0.5) * 1.8;
+            double y = -16.5 + (row + 0.5) * 30 / rows + (Rnd() - 0.5) * 2.4;
+            return new P(x, y);
+        }
+        void MakeGlyphs(int count)
+        {
+            int n = Math.Min(Math.Max(count, 6), 16);
+            const string set = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+            glyphs = new List<Glyph>();
+            for (int i = 0; i < n; i++)
+            {
+                string ch = i % 5 == 3 ? "-" : set[(int)(Rnd() * set.Length) % set.Length].ToString();
+                Glyph gl = new Glyph(Glyphs.Outline(ch));
+                gl.slotRot = (Rnd() - 0.5) * 1.6;
+                glyphs.Add(gl);
+            }
+            for (int i = 0; i < n; i++) glyphs[i].slot = Cell((i * 7 + 3) % n, n);
+        }
+        public void ShowWrapped(int count)
+        {
+            if (glyphs.Count == 0) MakeGlyphs(count);
+            load = Load.Bag; roll.x = 1; roll.to = 1; roll.v = 0; evert = 0;
+            foreach (Glyph gl in glyphs) { gl.p = gl.slot; gl.rot = gl.slotRot; gl.free = false; gl.alpha = 1; gl.scale = 1; }
+        }
+        void StopShake() { shakeT = null; shakeRot = 0; shakeX = 0; shakeY = 0; }
+
+        Beat Fly(Func<P> dest)
+        {
+            P a = new P(), b = new P(), c = new P();
+            return new Beat(() =>
+            {
+                a = pos; b = dest();
+                double d = M.Hypot(b.X - a.X, b.Y - a.Y);
+                c = new P((a.X + b.X) / 2, (a.Y + b.Y) / 2 - Math.Min(d * 0.18, 90 * D));
+                return d < 1 ? 0 : M.Clamp(d / (900 * D), 0.5, 1.1);
+            }, u =>
+            {
+                double e = M.FlightEase(u);
+                double wa = (1 - e) * (1 - e), wc = 2 * (1 - e) * e, wb = e * e;
+                pos = new P(wa * a.X + wc * c.X + wb * b.X, wa * a.Y + wc * c.Y + wb * b.Y);
+            });
+        }
+        Beat Move(P dest, double dur)
+        {
+            P a = new P();
+            return new Beat(() => { a = pos; return dur; }, u =>
+            {
+                double e = M.FlightEase(u);
+                pos = new P(a.X + (dest.X - a.X) * e, a.Y + (dest.Y - a.Y) * e);
+            });
+        }
+        /// A shake like a hand does it: fast, not regular, and it fades.
+        Beat Shake() { return new Beat(() => { shakeT = t; return 0.9; }, null, StopShake); }
+        Beat Rest() { return new Beat(() => { Play("arrive"); return 0.3; }); }
+        /// The end: a bin comes at the corner, the condom is thrown in, the lid shuts, the bin goes.
+        List<Beat> Finish()
+        {
+            bool go = false;
+            P a = new P();
+            List<Beat> list = new List<Beat>();
+            list.Add(new Beat(() =>
+            {
+                go = held.Count == 0 && alpha.to > 0;
+                if (!go) return 0;
+                trashT = t; trashShut = null;
+                return 0.45;
+            }));
+            list.Add(new Beat(() =>
+            {
+                if (!go) return 0;
+                a = pos; clipY = home.Y + 115 * Z;
+                return 0.62;
+            }, u =>
+            {
+                if (!go) return;
+                P b = new P(home.X, home.Y + 112 * Z), c = new P((a.X + b.X) / 2 - 26 * Z, a.Y - 62 * Z);
+                double e = u, wa = (1 - e) * (1 - e), wc = 2 * (1 - e) * e, wb = e * e;
+                pos = new P(wa * a.X + wc * c.X + wb * b.X, wa * a.Y + wc * c.Y + wb * b.Y);
+                spin = -u * 5.2;
+            }, () =>
+            {
+                if (!go) return;
+                alpha.x = 0; alpha.to = 0; alpha.v = 0;
+                clipY = null; spin = 0; load = Load.None; evert = 0; tilt.x = 0; tilt.to = 0;
+                pos = home; prev = home;
+                trashShut = t;
+            }));
+            list.Add(new Beat(() => go ? 0.95 : 0, null, () =>
+            {
+                if (go) { trashT = null; trashShut = null; }
+                if (held.Count == 0) { done = true; load = Load.None; }
+            }));
+            return list;
+        }
+
+        // ---- commands
+
+        /// Take the characters and wrap them. `source` is the place of the key on the screen: the
+        /// characters are cut out of it. null = they come at the condom. `count` = length of the key.
+        public void Grab(string name, R? source, int count)
+        {
+            bool carrying = held.Count > 0;
+            held.Add(name);
+            if (carrying)
+            {
+                steps.Add(new Beat(() => { Appear(); return 0; }));
+                steps.Add(Shake());
+                return;
+            }
+            // A new condom comes in a foil pouch. The pouch tears open and the rolled condom comes out.
+            bool pouch = false;
+            steps.Add(new Beat(() =>
+            {
+                pouch = alpha.to == 0;
+                load = Load.None; evert = 0; roll.x = 0; roll.to = 0; roll.v = 0;
+                if (!pouch) { Appear(); return 0; }
+                done = false; pouchT = t; pos = home; prev = home;
+                return 0.98;
+            }));
+            steps.Add(new Beat(() =>
+            {
+                if (!pouch) return 0;
+                alpha.x = 1; alpha.to = 1; alpha.v = 0;
+                return 0.32;
+            }, u => { if (pouch) pos = new P(home.X, home.Y - 52 * Z * M.FlightEase(u)); }));
+            if (source.HasValue)
+            {
+                // The row of characters starts at the left of the field. The condom lies down on the row,
+                // tip at the left, stretches to the end of the field, and snaps back with all of them.
+                R r = source.Value;
+                double left = r.MinX + 8 * D, right = r.MaxX - 8 * D;
+                P side = new P(left + 34 * Z, r.MidY);
+                P up = new P(Math.Min(Math.Max(left + 60 * Z, side.X), Math.Max(right - 20 * Z, side.X)), r.MinY - 40 * Z);
+                P a = new P();
+                steps.Add(Fly(() => new P(side.X, r.MinY - 44 * Z)));
+                // the cut: a dashed line runs round the source, the characters come loose
+                steps.Add(new Beat(() =>
+                {
+                    MakeGlyphs(count);
+                    int n = glyphs.Count;
+                    double row = Math.Max(Math.Min(right - left - 16 * D, n * 7.5 * Z), 40 * D);
+                    for (int i = 0; i < n; i++)
+                    {
+                        Glyph gl = glyphs[i];
+                        gl.from = new P(left + 8 * D + row * (i + 0.5) / n, r.MidY);
+                        gl.p = gl.from; gl.scale = 0; gl.rot = 0; gl.free = false;
+                    }
+                    load = Load.Source; loadT = t;
+                    cut = r; cutT = t; cutOut = null;
+                    return 0.55;
+                }));
+                // sideways and down on the row
+                steps.Add(new Beat(() =>
+                {
+                    snapping = false; load = Load.Swallow; tilt.to = -Math.PI / 2; roll.to = 1; a = pos;
+                    return 0.36;
+                }, u =>
+                {
+                    double e = M.FlightEase(u);
+                    pos = new P(a.X + (side.X - a.X) * e, a.Y + (side.Y - a.Y) * e);
+                }));
+                // the stretch, almost to the size of the field
+                steps.Add(new Beat(() =>
+                {
+                    stretch.to = Math.Max(0, (right - side.X) / Z - 19);
+                    return 0.3;
+                }, null, () => { cutOut = t; }));
+                // the snap
+                steps.Add(new Beat(() => { snapping = true; stretch.to = 0; Play("gulp"); return 0.36; }, null, () =>
+                {
+                    snapping = false;
+                    foreach (Glyph gl in glyphs)
+                    {
+                        double dx = gl.p.X - pos.X, dy = gl.p.Y - pos.Y;
+                        gl.p = new P(Math.Min(Math.Max(-dy / Z, -6), 6), Math.Min(Math.Max(dx / Z, -17), 16));
+                        gl.v = new P(); gl.free = false; gl.scale = 1;
+                    }
+                    load = Load.Bag;
+                }));
+                // it is brought up
+                steps.Add(new Beat(() => { tilt.to = 0; a = pos; return 0.42; }, u =>
+                {
+                    double e = M.FlightEase(u);
+                    pos = new P(a.X + (up.X - a.X) * e, a.Y + (up.Y - a.Y) * e);
+                }));
+            }
+            else
+            {
+                // no place on the screen: the characters come together at the corner
+                P clump = home;
+                steps.Add(Fly(() => new P(clump.X, clump.Y - 30 * Z)));
+                steps.Add(new Beat(() =>
+                {
+                    MakeGlyphs(count);
+                    for (int i = 0; i < glyphs.Count; i++)
+                    {
+                        Glyph gl = glyphs[i];
+                        gl.p = clump; gl.scale = 0;
+                        gl.from = clump; gl.fromScale = 0;
+                        gl.to = new P(clump.X + gl.slot.X * Z, clump.Y + gl.slot.Y * Z);
+                        gl.delay = i * 0.022;
+                    }
+                    load = Load.Gather; loadT = t;
+                    return 0.5 + glyphs.Count * 0.022;
+                }));
+                steps.Add(Move(clump, 0.2));
+                steps.Add(new Beat(() => { roll.to = 1; return 0.6; }, null, () =>
+                {
+                    load = Load.Bag;
+                    foreach (Glyph gl in glyphs) { gl.p = gl.slot; gl.v = new P(); }
+                }));
+            }
+            steps.Add(Shake());
+            steps.Add(Fly(() => home));
+            steps.Add(Rest());
+        }
+
+        /// Carry the load to a field. Over the field the film turns inside out through its own rim and
+        /// a shake pours the characters into the field. The film stays; it flips back at home.
+        /// `onContact(id)` fires when half of the characters are in the field.
+        public void Put(string id, R rect, int count)
+        {
+            double x = rect.MinX + Math.Min(rect.W / 2, 28 * D);
+            P over = new P(x, rect.MinY - (19 + 53 + 5) * Z);
+            bool fired = false;
+            steps.Add(new Beat(() =>
+            {
+                Appear();
+                if (load != Load.Bag) ShowWrapped(count);
+                field = rect; fieldT = t; fieldOut = null; fieldDone = false;
+                return 0.12;
+            }));
+            steps.Add(Fly(() => over));
+            steps.Add(new Beat(() =>
+            {
+                shakeT = t; load = Load.Pour; loadT = t; landed = 0;
+                int n = glyphs.Count;
+                double stepX = Math.Min(7 * Z, (rect.W - 20 * D) / Math.Max(n, 1));
+                for (int i = 0; i < n; i++)
+                {
+                    Glyph gl = glyphs[i];
+                    gl.free = false; gl.landed = false;
+                    gl.delay = 0.25 + i * 0.035;
+                    gl.to = new P(rect.MinX + 12 * D + stepX * i, rect.MidY);
+                }
+                return 1.1;
+            }, u =>
+            {
+                evert = M.FlightEase(Math.Min(u / 0.8, 1));
+                if (!fired && landed * 2 >= glyphs.Count) { fired = true; onContact(id); }
+            }, () =>
+            {
+                if (!fired) onContact(id);
+                StopShake(); evert = 1; load = Load.None; fieldDone = true;
+            }));
+            steps.Add(new Beat(() => 0.45, null, () => { fieldOut = t; }));
+            steps.Add(Fly(() => home));
+            steps.Add(new Beat(() => 0.5, u => { evert = 1 - M.FlightEase(u); }, () => { evert = 0; }));
+            steps.Add(new Beat(() =>
+            {
+                if (held.Count > 0)
+                {
+                    ShowWrapped(count);
+                    foreach (Glyph gl in glyphs) gl.scale = 0;
+                }
+                return 0.3;
+            }));
+            steps.AddRange(Finish());
+        }
+
+        public void Drop(string name)
+        {
+            held.Remove(name);
+            steps.AddRange(Finish());
+        }
+
+        // ---- time
+
+        void UpdateGlyphs(double dt)
+        {
+            int n = glyphs.Count;
+            double h = dt;
+            if (n == 0) return;
+            switch (load)
+            {
+                case Load.None:
+                    break;
+                case Load.Source:
+                    for (int i = 0; i < n; i++)
+                    {
+                        double e = M.OpenEase(M.Clamp((t - loadT - 0.1 - i * 0.014) / 0.18, 0, 1));
+                        glyphs[i].scale = e;
+                        glyphs[i].p = new P(glyphs[i].from.X, glyphs[i].from.Y - 5 * D * e);
+                    }
+                    break;
+                case Load.Swallow:
+                    {
+                        // the open end goes over the row; when it snaps back it takes each character with it
+                        double rimX = Math.Max(pos.X + (19 + stretch.x) * Z - 8 * Z, pos.X - 14 * Z);
+                        for (int i = 0; i < n; i++)
+                        {
+                            Glyph gl = glyphs[i];
+                            gl.scale += (1 - gl.scale) * Math.Min(1, h * 20);
+                            if (snapping && gl.p.X > rimX)
+                            {
+                                gl.free = true;
+                                gl.p.X = rimX - (i % 4) * 2.2 * Z;
+                                gl.p.Y = gl.from.Y + Math.Sin(i * 2.3 + t * 30) * 2.6 * Z;
+                                gl.rot += h * (i % 2 == 0 ? 14 : -14);
+                            }
+                        }
+                    }
+                    break;
+                case Load.Gather:
+                    for (int i = 0; i < n; i++)
+                    {
+                        Glyph gl = glyphs[i];
+                        double u = M.Clamp((t - loadT - gl.delay) / 0.45, 0, 1);
+                        double e = M.FlightEase(u), arc = Math.Sin(Math.PI * u);
+                        P a = gl.from, b = gl.to;
+                        gl.p = new P(a.X + (b.X - a.X) * e, a.Y + (b.Y - a.Y) * e - arc * 12 * Z);
+                        gl.rot = gl.slotRot * e + arc * (i % 2 == 0 ? 1.5 : -1.5);
+                        gl.scale = gl.fromScale + (1 - gl.fromScale) * e;
+                    }
+                    break;
+                case Load.Bag:
+                case Load.Pour:
+                    {
+                        // the jumble: now and then some characters get a new place; more often when the film moves
+                        jumble += dt * (0.12 + act * 3.2);
+                        if (jumble > 0.1)
+                        {
+                            jumble = 0;
+                            for (int k = 0; k < 2; k++)
+                            {
+                                int a = (int)(Rnd() * n) % n, b = (int)(Rnd() * n) % n;
+                                P sa = glyphs[a].slot; glyphs[a].slot = glyphs[b].slot; glyphs[b].slot = sa;   // two characters change places
+                                glyphs[a].slotRot = (Rnd() - 0.5) * 1.8; glyphs[b].slotRot = (Rnd() - 0.5) * 1.8;
+                            }
+                        }
+                        double tipY = -34 + evert * 106;      // in a flip the tip comes down and pushes the load out
+                        for (int i = 0; i < n; i++)
+                        {
+                            Glyph gl = glyphs[i];
+                            if (gl.free)
+                            {
+                                double u = M.Clamp((t - gl.t0) / 0.42, 0, 1);
+                                gl.p = new P(gl.from.X + (gl.to.X - gl.from.X) * u, gl.from.Y + (gl.to.Y - gl.from.Y) * u * u);
+                                gl.rot += h * (i % 2 == 0 ? 9 : -9) * (1 - u);
+                                gl.rot *= 1 - Math.Min(1, h * 6 * u);
+                                gl.alpha = u > 0.8 ? 1 - (u - 0.8) / 0.2 : 1;
+                                if (u >= 1 && !gl.landed) { gl.landed = true; landed += 1; }
+                            }
+                            else if (load == Load.Pour && t - loadT >= gl.delay)
+                            {
+                                gl.free = true; gl.t0 = t;
+                                gl.from = new P(pos.X + gl.p.X * 0.6 * Z + shakeX, pos.Y + 21 * Z);
+                                gl.p = gl.from;
+                            }
+                            else
+                            {
+                                gl.v.X += ((gl.slot.X - gl.p.X) * 80 - gl.v.X * 8) * h;
+                                gl.v.Y += ((gl.slot.Y - gl.p.Y) * 80 - gl.v.Y * 8) * h;
+                                gl.p.X += gl.v.X * h; gl.p.Y += gl.v.Y * h;
+                                gl.p.Y = Math.Min(Math.Max(gl.p.Y, tipY + 10), 16);
+                                gl.rot += (gl.slotRot - gl.rot) * Math.Min(1, h * 9);
+                                gl.scale += (1 - gl.scale) * Math.Min(1, h * 14);
+                            }
+                        }
+                    }
+                    break;
+            }
+        }
+
+        static readonly double[] amps = { 1.0, 0.72, 1.12, 0.58, 0.95, 0.66, 0.88, 0.5, 0.8, 0.6, 0.7, 0.5 };
+
+        public void Advance(double dt)
+        {
+            t += dt;
+            while (steps.Count > 0)
+            {
+                Beat s = steps[0];
+                if (!stepBegun) { stepDur = s.Begin(); stepStart = t; stepBegun = true; }
+                double u = stepDur <= 0 ? 1 : Math.Min((t - stepStart) / stepDur, 1);
+                if (s.Tick != null) s.Tick(u);
+                if (u < 1) break;
+                if (s.End != null) s.End();
+                steps.RemoveAt(0); stepBegun = false;
+            }
+            if (shakeT.HasValue)
+            {
+                double tau = t - shakeT.Value, u = M.Clamp(tau / 0.9, 0, 1);
+                double env = Math.Pow(Math.Max(0, Math.Sin(Math.PI * u)), 0.8);
+                double phase = 2 * Math.PI * 6.4 * tau + 0.7 * Math.Sin(2 * Math.PI * 1.7 * tau);
+                double amp = amps[Math.Min((int)(phase / Math.PI), amps.Length - 1)];
+                shakeRot = 0.34 * env * amp * Math.Sin(phase);
+                shakeX = 6 * D * env * amp * Math.Sin(phase + 1.1);
+                shakeY = 2.6 * D * env * Math.Sin(2 * phase + 0.4);
+            }
+            double vx = (pos.X - prev.X) / dt / D, vy = (pos.Y - prev.Y) / dt / D;
+            prev = pos;
+            double speed = M.Hypot(vx, vy);
+            lean.to = M.Clamp(vx * 0.00035, -0.3, 0.3);
+            squash.to = -Math.Min(speed * 0.00018, 0.16);
+            swing.to = M.Clamp(-vx * 0.0011, -0.5, 0.5) - shakeRot * 1.3;
+            bend.to = M.Clamp(-vx * 0.022, -14, 14) - shakeRot * 34 + 1.6 * Math.Sin(t * 0.9);
+            bend2.to = M.Clamp(vx * 0.008, -6, 6) + shakeRot * 12;
+            hover.to = steps.Count == 0 ? 1 : 0;
+            double want = M.Clamp(speed / 500 + Math.Abs(shakeRot) * 3, 0, 1.5);
+            act += (want - act) * Math.Min(1, dt * 7);
+            flutter += dt * (0.7 + act * 7);
+            roll.Step(dt); scale.Step(dt); squash.Step(dt); lean.Step(dt);
+            swing.Step(dt); bend.Step(dt); bend2.Step(dt); alpha.Step(dt); hover.Step(dt);
+            tilt.Step(dt); stretch.Step(dt);
+            UpdateGlyphs(dt);
+            if (gesture != null && t - gestureT >= gesture.dur) gesture = null;
+            if (pouchT.HasValue && t - pouchT.Value > 1.9) pouchT = null;
+            if (fieldOut.HasValue && t - fieldOut.Value >= 0.35) { field = null; fieldOut = null; }
+            if (cutOut.HasValue && t - cutOut.Value >= 0.3) { cut = null; cutOut = null; }
+        }
+
+        /// The screen box that holds all that is drawn now (for the overlay window).
+        public R Extent()
+        {
+            double x0 = double.MaxValue, y0 = double.MaxValue, x1 = double.MinValue, y1 = double.MinValue;
+            Action<double, double, double, double> add = (x, y, w, h) =>
+            {
+                x0 = Math.Min(x0, x); y0 = Math.Min(y0, y); x1 = Math.Max(x1, x + w); y1 = Math.Max(y1, y + h);
+            };
+            if (alpha.x > 0.01)
+            {
+                double reach = (Math.Max(80, 36 + Math.Max(0, stretch.x)) + 16) * Z * 1.4 + 14 * D;
+                add(pos.X - reach, pos.Y - reach, 2 * reach, 2 * reach);
+            }
+            bool loose = load == Load.Source || load == Load.Swallow || load == Load.Gather;
+            if (loose || load == Load.Pour)
+                foreach (Glyph gl in glyphs)
+                    if (loose || gl.free) add(gl.p.X - 14 * Z, gl.p.Y - 14 * Z, 28 * Z, 28 * Z);
+            if (cut.HasValue) { R c = cut.Value.Inset(-34 * D, -34 * D); add(c.X, c.Y, c.W, c.H); }
+            if (field.HasValue) { R c = field.Value.Inset(-34 * D, -34 * D); add(c.X, c.Y, c.W, c.H); }
+            if (pouchT.HasValue) add(home.X - 130 * Z, home.Y - 90 * Z, 240 * Z, 270 * Z);
+            if (trashT.HasValue) add(home.X - 80 * Z, home.Y - 10 * Z, 160 * Z, 160 * Z);
+            if (x0 > x1) return new R(home.X, home.Y, 1, 1);
+            return new R(x0, y0, x1 - x0, y1 - y0);
+        }
+
+        // ---- drawing (origin top left, y down)
+
+        /// One character: dark, with a white edge so that it shows on each background.
+        void DrawGlyph(G g, Glyph gl, double size, bool halo, bool fill)
+        {
+            if (gl.alpha <= 0.01 || gl.scale <= 0.01) return;
+            g.Save();
+            g.Translate(gl.p.X, gl.p.Y); g.Rotate(gl.rot); g.Scale(size * gl.scale, size * gl.scale);
+            g.alpha *= gl.alpha;
+            if (halo) g.Stroke(gl.outline, g.C(255, 255, 255), 0.18 * 6.8, true);
+            if (fill) g.Fill(gl.outline, g.C(24, 26, 36));
+            g.Restore();
+        }
+
+        class Film
+        {
+            public List<P> left = new List<P>(), right = new List<P>();
+            public GraphicsPath path = new GraphicsPath();
+        }
+
+        /// The outline of the film, from `top` down over `len`. It is a loose bag, not a tube: it falls
+        /// in round the shaft of the key, its edges have wrinkles that move, and all of it flops.
+        /// `tube` = an open piece with no tip (the part that is not yet through the rim in a flip).
+        Film MakeFilm(double len, double top, bool tube, bool keyed)
+        {
+            double limp = keyed ? 1 : 1.5;
+            double thin = thinNow;
+            double b1 = M.Clamp(bend.x, -16, 16) * limp, b2 = M.Clamp(bend2.x, -8, 8) * limp;
+            double sw = Math.Sin(M.Clamp(swing.x, -0.22, 0.22));
+            double fl = flutter, loose = 0.8 + act * 0.8;
+            Func<double, double> bas = s =>
+            {
+                if (tube) return 9.4;
+                if (s < 6) return 3.4 * Math.Sqrt(Math.Min(1, (s + 0.3) / 3.2));
+                double rd = keyed ? 9.9 : 8.6;
+                if (s < 17) { double k = (s - 6) / 11; return 3.4 + (rd - 3.4) * Math.Sqrt(1 - (1 - k) * (1 - k)); }
+                if (!keyed) return rd;
+                return rd + 1.3 * M.SS(22, 32, s) * M.SS(len, len - 8, s);      // the load makes a belly
+            };
+            Func<double, double> mid = s =>
+            {
+                double k = Math.Min((len - s) / 53, 1);
+                double m = b1 * k * k + b2 * Math.Sin(Math.PI * k) * 0.8;
+                if (keyed && !tube) m += sw * (s - 20.5) * 0.5 * M.SS(14, 24, s) * M.SS(len, len - 3, s);
+                return m;
+            };
+            Func<double, double, double> wrinkle = (s, side) =>
+            {
+                double slack = M.SS(8, 22, tube ? s + 16 : s) * M.SS(len, len - 5, s) * loose;
+                double a = Math.Sin(s * 0.30 + side * 1.9 + fl) * 1.15;
+                double b = Math.Sin(s * 0.62 + side * 0.7 - fl * 1.3) * 0.4;
+                return slack * (a + b);
+            };
+            Film f = new Film();
+            double q0 = 0;
+            while (true)
+            {
+                double q = Math.Min(q0, len), m = mid(q), h = bas(q) * (1 + (thin - 1) * M.SS(6, 17, tube ? 17 : q));
+                f.left.Add(new P(m - h - wrinkle(q, -1), top + q));
+                f.right.Add(new P(m + h + wrinkle(q, 1), top + q));
+                if (q0 >= len) break;
+                q0 += 0.5;
+            }
+            if (tube) f.path.AddLine(G.Pt(f.left[0]), G.Pt(f.right[0]));
+            else G.AddQuad(f.path, f.left[0], new P((f.left[0].X + f.right[0].X) / 2, top - 1.4), f.right[0]);
+            PointF[] side2 = new PointF[f.right.Count + f.left.Count];
+            for (int i = 0; i < f.right.Count; i++) side2[i] = G.Pt(f.right[i]);
+            for (int i = 0; i < f.left.Count; i++) side2[f.right.Count + i] = G.Pt(f.left[f.left.Count - 1 - i]);
+            f.path.AddLines(side2);
+            f.path.CloseFigure();
+            return f;
+        }
+
+        /// A path along one edge, a little inside it.
+        static GraphicsPath Along(List<P> pts, double from, double to, double inset)
+        {
+            int a = (int)(from * 2), b = Math.Min((int)(to * 2), pts.Count - 1);
+            if (b - a < 4) return null;
+            PointF[] arr = new PointF[b - a + 1];
+            for (int i = a; i <= b; i++) arr[i - a] = G.Pt(pts[i].X + inset, pts[i].Y);
+            GraphicsPath p = new GraphicsPath();
+            p.AddLines(arr);
+            return p;
+        }
+
+        static void Fold(G g, P a, P c, P b)
+        {
+            double[] dys = { 0, 0.9 };
+            Color[] cols = { g.C(104, 80, 50, 0.26), g.C(255, 255, 255, 0.42) };
+            for (int k = 0; k < 2; k++)
+            {
+                double dy = dys[k];
+                using (GraphicsPath p = G.Quad(new P(a.X, a.Y + dy), new P(c.X, c.Y + dy), new P(b.X, b.Y + dy)))
+                    g.Stroke(p, cols[k], 0.7, true);
+            }
+        }
+
+        /// Thin soft plastic: a milky film, bright and dark edges, broken highlights that follow the folds.
+        void DrawFilm(G g, Film f, double len, double top, bool tube, bool keyed)
+        {
+            double x0 = double.MaxValue, x1 = double.MinValue;
+            foreach (P q in f.left) { x0 = Math.Min(x0, q.X); x1 = Math.Max(x1, q.X); }
+            foreach (P q in f.right) { x0 = Math.Min(x0, q.X); x1 = Math.Max(x1, q.X); }
+            if (x1 - x0 < 0.01) { x0 = -10; x1 = 10; }
+
+            g.Save();
+            g.Shadow(f.path, 0, 6, 11, g.C(0, 0, 0, 0.28 * 0.24));
+            g.Fill(f.path, g.C(255, 242, 214, 0.24));
+            g.Restore();
+
+            g.Save();
+            g.Clip(f.path);
+            g.FillLinear(f.path, x0, 0, x1, 0, new double[] { 0, 0.16, 0.5, 0.84, 1 },
+                new Color[] { g.C(255, 255, 255, 0.62), g.C(255, 250, 236, 0.20), g.C(255, 244, 220, 0.03), g.C(196, 168, 128, 0.20), g.C(120, 92, 58, 0.50) });
+            if (!tube)
+                g.FillLinear(f.path, 0, top, 0, top + 20, new double[] { 0, 1 }, new Color[] { g.C(255, 240, 205, 0.42), g.C(255, 240, 205, 0) });
+            double o = tube ? 0 : 12;
+            double[][] spans = { new double[] { o + 1, o + 13 }, new double[] { o + 18, Math.Min(o + 32, len - 5) } };
+            foreach (double[] sp in spans)
+            {
+                GraphicsPath p = Along(f.left, sp[0], sp[1], 2.7);
+                if (p == null) continue;
+                g.Glow(p, 1.9, 1.8, g.C(255, 255, 255, 0.85), true);
+                g.Stroke(p, g.C(255, 255, 255, 0.86), 1.9, true);
+                p.Dispose();
+            }
+            GraphicsPath rp = Along(f.right, o + 6, Math.Min(o + 20, len - 6), -2.4);
+            if (rp != null) { g.Stroke(rp, g.C(255, 255, 255, 0.32), 1, true); rp.Dispose(); }
+            if (!tube) g.FillEllipse(f.left[0].X + 0.9, top + 1.4, 1.6, 3, g.C(255, 255, 255, 0.85));
+            // folds where the film falls in round the shaft
+            if (keyed && !tube && len > 44)
+            {
+                P l1 = f.left[54], r1 = f.right[62], l2 = f.left[78], r2 = f.right[50];
+                Fold(g, l1, new P(l1.X + 5, l1.Y + 1), new P(l1.X + 7.5, l1.Y + 8));
+                Fold(g, r1, new P(r1.X - 5, r1.Y + 2), new P(r1.X - 8, r1.Y + 9));
+                Fold(g, l2, new P(l2.X + 4, l2.Y - 1), new P(l2.X + 6, l2.Y - 7));
+                Fold(g, r2, new P(r2.X - 3, r2.Y + 1), new P(r2.X - 4.5, r2.Y + 6));
+            }
+            g.Stroke(f.path, g.C(255, 255, 255, 0.5), 1.6, true);
+            g.Restore();
+            g.Stroke(f.path, g.C(104, 80, 50, 0.42), 0.8, false);
+        }
+
+        /// The rolled rim: thick when the film is rolled up, thin when it is rolled out.
+        void DrawRim(G g, double cy, double rl)
+        {
+            double th = 4.4 - 2.3 * rl, rw = 12.6 * (0.35 + 0.65 * thinNow);
+            using (GraphicsPath rim = G.RoundRect(-rw, cy - th, rw * 2, th * 2, th))
+            {
+                g.Save();
+                g.Shadow(rim, 0, 2, 4, g.C(0, 0, 0, 0.28 * 0.9));
+                g.Fill(rim, g.C(244, 226, 190, 0.9));
+                g.Restore();
+                g.FillLinear(rim, 0, cy - th, 0, cy + th, new double[] { 0, 0.45, 1 },
+                    new Color[] { g.C(255, 252, 240, 0.95), g.C(240, 220, 182, 0.6), g.C(150, 118, 76, 0.8) });
+                g.Stroke(rim, g.C(104, 80, 50, 0.5), 0.8, false);
+            }
+            using (GraphicsPath ln = G.Line(-rw * 0.62, cy - th * 0.38, -rw * 0.12, cy - th * 0.38))
+                g.Stroke(ln, g.C(255, 255, 255, 0.9), Math.Max(0.9, th * 0.38), true);
+        }
+
+        void DrawCondom(G g)
+        {
+            const double top = -34;
+            Action contents = () =>
+            {
+                if (load != Load.Bag && load != Load.Pour) return;
+                foreach (Glyph gl in glyphs) if (!gl.free) DrawGlyph(g, gl, 1, true, false);
+                foreach (Glyph gl in glyphs) if (!gl.free) DrawGlyph(g, gl, 1, false, true);
+            };
+            if (evert < 0.01)
+            {
+                double extra = Math.Max(stretch.x, -12);
+                thinNow = Math.Max(0.5, 1 / Math.Sqrt(1 + Math.Max(extra, 0) / 53));
+                double rl = M.Clamp(roll.x, 0, 1.04), len = 17 + 36 * rl + extra * rl;
+                bool keyed = load == Load.Bag || load == Load.Gather;
+                contents();
+                Film f = MakeFilm(len, top, false, keyed);
+                DrawFilm(g, f, len, top, false, keyed);
+                f.path.Dispose();
+                DrawRim(g, top + len, rl);
+                thinNow = 1;
+                return;
+            }
+            // The flip. The tip goes down through the rim. `high` is the film that is still above the rim;
+            // the part that went through is the same shape upside down, from the fold to the tip.
+            const double full = 53, rimY = top + full;
+            double through = evert * 2 * full, high = full - through / 2, inner = through / 2;
+            g.Save();
+            g.Translate(0, rimY - high); g.Scale(0.87, -1);
+            Film fi = MakeFilm(inner, -inner, false, false);
+            DrawFilm(g, fi, inner, -inner, false, false);
+            fi.path.Dispose();
+            g.Restore();
+            contents();
+            if (high > 1.5)
+            {
+                Film ft = MakeFilm(high, rimY - high, true, false);
+                DrawFilm(g, ft, high, rimY - high, true, false);
+                ft.path.Dispose();
+                using (GraphicsPath lip = G.RoundRect(-9.9, rimY - high - 1.3, 19.8, 2.6, 1.3))
+                {
+                    g.Fill(lip, g.C(250, 238, 212, 0.85));
+                    g.Stroke(lip, g.C(104, 80, 50, 0.4), 0.7, false);
+                }
+            }
+            DrawRim(g, rimY, 1);
+        }
+
+        /// The cut: a dashed line runs round the source like a pair of scissors goes round it.
+        void DrawCut(G g)
+        {
+            if (!cut.HasValue) return;
+            R box = cut.Value.Inset(-4 * D, -4 * D);
+            double fade = cutOut.HasValue ? 1 - M.Clamp((t - cutOut.Value) / 0.3, 0, 1) : 1;
+            double total = 2 * (box.W + box.H);
+            double left = total * M.FlightEase(M.Clamp((t - cutT) / 0.42, 0, 1));
+            P[] corners = { new P(box.MinX, box.MinY), new P(box.MaxX, box.MinY), new P(box.MaxX, box.MaxY), new P(box.MinX, box.MaxY), new P(box.MinX, box.MinY) };
+            List<PointF> pts = new List<PointF>();
+            pts.Add(G.Pt(corners[0]));
+            P head = corners[0], dir = new P(1, 0);
+            for (int i = 1; i < corners.Length && left > 0; i++)
+            {
+                P a = corners[i - 1], b = corners[i];
+                double d = M.Hypot(b.X - a.X, b.Y - a.Y);
+                if (d < 1e-6) continue;
+                double k = Math.Min(left / d, 1);
+                head = new P(a.X + (b.X - a.X) * k, a.Y + (b.Y - a.Y) * k);
+                dir = new P((b.X - a.X) / d, (b.Y - a.Y) / d);
+                pts.Add(G.Pt(head)); left -= d;
+            }
+            if (pts.Count > 1)
+            {
+                using (GraphicsPath path = new GraphicsPath())
+                {
+                    path.AddLines(pts.ToArray());
+                    g.StrokeDash(path, g.C(20, 22, 30, 0.6 * fade), 3 * D, 5 * D, 3.5 * D);
+                    g.StrokeDash(path, g.C(255, 255, 255, fade), 1.5 * D, 5 * D, 3.5 * D);
+                }
+            }
+            // the scissors at the head of the cut: two blades that open and shut
+            if (t - cutT < 0.42)
+            {
+                double snip = 0.42 * Math.Abs(Math.Sin(t * 34));
+                g.Save();
+                g.Translate(head.X, head.Y); g.Rotate(Math.Atan2(dir.Y, dir.X)); g.Scale(D, D);
+                foreach (double sgn in new double[] { -1, 1 })
+                {
+                    g.Save(); g.Rotate(sgn * snip);
+                    using (GraphicsPath blade = G.Line(-9, 0, 9, 0))
+                    {
+                        g.Stroke(blade, g.C(20, 22, 30, 0.7), 4.4, true);
+                        g.Stroke(blade, g.C(236, 240, 246), 2.4, true);
+                    }
+                    g.FillEllipse(-16.5, sgn * 3.5 - 4.5, 9, 9, g.C(20, 22, 30, 0.7));
+                    g.FillEllipse(-15.5, sgn * 3.5 - 3.5, 7, 7, g.C(226, 60, 76));
+                    g.ClearEllipse(-13.5, sgn * 3.5 - 1.5, 3, 3);
+                    g.Restore();
+                }
+                g.Restore();
+            }
+        }
+
+        static void Band(G g, double x, double y, double w, double h, double rad)
+        {
+            using (GraphicsPath p = G.RoundRect(x, y, w, h, rad))
+            {
+                g.FillLinear(p, 0, y, 0, y + h, new double[] { 0, 0.5, 1 }, new Color[] { g.C(240, 244, 250), g.C(170, 179, 198), g.C(96, 106, 128) });
+                g.Stroke(p, g.C(52, 58, 76, 0.75), 0.8, false);
+            }
+        }
+
+        static GraphicsPath binBody;
+        static void TrashFront(G g, double lid)
+        {
+            if (binBody == null)
+            {
+                binBody = new GraphicsPath();
+                binBody.AddLine(-17f, -42f, 17f, -42f);
+                binBody.AddLine(17f, -42f, 13.5f, -2f);
+                G.AddQuad(binBody, new P(13.5, -2), new P(0, 2), new P(-13.5, -2));
+                binBody.CloseFigure();
+            }
+            g.Save();
+            g.Shadow(binBody, 0, 5, 9, g.C(0, 0, 0, 0.35));
+            g.Fill(binBody, g.C(150, 160, 178));
+            g.Restore();
+            g.Save();
+            g.Clip(binBody);
+            g.FillLinear(binBody, -17, 0, 17, 0, new double[] { 0, 0.2, 0.42, 0.8, 1 },
+                new Color[] { g.C(132, 142, 162), g.C(228, 233, 242), g.C(170, 179, 198), g.C(112, 122, 144), g.C(78, 86, 106) });
+            for (int i = -2; i <= 2; i++)
+            {
+                double xt = i * 6.2, xb = i * 4.9;
+                using (GraphicsPath a = G.Line(xt, -38, xb, -4)) g.Stroke(a, g.C(60, 68, 88, 0.45), 0.9, false);
+                using (GraphicsPath b = G.Line(xt - 1, -38, xb - 1, -4)) g.Stroke(b, g.C(255, 255, 255, 0.5), 0.7, false);
+            }
+            g.Restore();
+            g.Stroke(binBody, g.C(52, 58, 76, 0.75), 0.8, false);
+            Band(g, -18.5, -45, 37, 4.6, 2.3);
+            // the lid turns on a hinge at the right
+            g.Save();
+            g.Translate(18.5, -45); g.Rotate(lid); g.Translate(-18.5, 45);
+            Band(g, -4.5, -53.5, 9, 4, 2);
+            Band(g, -19.5, -50.5, 39, 5.6, 2.8);
+            g.Restore();
+        }
+
+        /// The bin: a metal can with ribs and a lid on a hinge. `front` = the part that hides what is in it.
+        void DrawTrash(G g, bool front)
+        {
+            if (!trashT.HasValue) return;
+            double tau = t - trashT.Value;
+            double grow = M.OpenEase(M.Clamp(tau / 0.25, 0, 1));
+            double lid = 1.25 * M.FlightEase(M.Clamp((tau - 0.12) / 0.3, 0, 1));
+            double bounce = 0, fade = 1;
+            if (trashShut.HasValue)
+            {
+                double a = t - trashShut.Value;
+                lid = 1.25 * (1 - M.Clamp(a / 0.13, 0, 1));
+                if (a > 0.13) bounce = 0.09 * Math.Exp(-9 * (a - 0.13)) * Math.Cos(34 * (a - 0.13));
+                fade = 1 - M.Clamp((a - 0.6) / 0.3, 0, 1);
+            }
+            if (grow < 0.001) return;
+            g.Save();
+            g.Translate(home.X, home.Y + 122 * Z);       // the bottom of the bin
+            g.Scale(Z * grow * (1 + bounce), Z * grow * (1 - bounce));
+            if (!front)
+            {
+                // the dark hole
+                g.alpha *= fade;
+                g.FillEllipse(-16.5, -46, 33, 7, g.C(16, 18, 24, 0.95));
+                g.Restore();
+                return;
+            }
+            double l = lid;
+            g.Layer(fade, -60, -110, 120, 125, s => TrashFront(s, l));
+            g.Restore();
+        }
+
+        static GraphicsPath pouchShape;
+        /// The pouch outline, 46 x 46 with its middle at the origin, with crimped ends.
+        static GraphicsPath PouchShape()
+        {
+            if (pouchShape != null) return pouchShape;
+            const double w = 23; const int n = 12; double st = 2 * w / n;
+            List<PointF> pts = new List<PointF>();
+            pts.Add(G.Pt(-w, -w));
+            for (int i = 0; i < n; i++) { double x = -w + i * st; pts.Add(G.Pt(x + st / 2, -w - 2.2)); pts.Add(G.Pt(x + st, -w)); }
+            pts.Add(G.Pt(w, w));
+            for (int i = 0; i < n; i++) { double x = w - i * st; pts.Add(G.Pt(x - st / 2, w + 2.2)); pts.Add(G.Pt(x - st, w)); }
+            pouchShape = G.Polygon(pts.ToArray());
+            return pouchShape;
+        }
+
+        /// The whole pouch: red foil, crimped ends, seal lines.
+        static void PouchArt(G g)
+        {
+            const double w = 23;
+            GraphicsPath p = PouchShape();
+            g.Save();
+            g.Shadow(p, 0, 5, 9, g.C(0, 0, 0, 0.32));
+            g.Fill(p, g.C(190, 30, 48));
+            g.Restore();
+            g.Save();
+            g.Clip(p);
+            g.FillLinear(p, -w, -w, w, w, new double[] { 0, 0.25, 0.45, 0.6, 0.8, 1 },
+                new Color[] { g.C(226, 52, 70), g.C(150, 18, 36), g.C(240, 92, 104), g.C(168, 24, 44), g.C(220, 50, 68), g.C(122, 12, 30) });
+            // crimp lines on the two sealed ends
+            using (GraphicsPath cr = new GraphicsPath())
+            {
+                for (double x = -w + 1; x < w; x += 2)
+                {
+                    foreach (double y in new double[] { -w, w - 5 }) { cr.StartFigure(); cr.AddLine(G.F(x), G.F(y), G.F(x), G.F(y + 5)); }
+                }
+                g.Stroke(cr, g.C(84, 6, 18, 0.34), 0.5, false);
+            }
+            // seal lines: a dark line and a light line
+            double[] dxs = { 0.5, -0.5 };
+            Color[] cols = { g.C(90, 8, 22, 0.5), g.C(255, 176, 184, 0.6) };
+            for (int k = 0; k < 2; k++)
+            {
+                using (GraphicsPath sl = new GraphicsPath())
+                {
+                    sl.StartFigure(); sl.AddLine(G.F(-w), G.F(-w + 5 + dxs[k]), G.F(w), G.F(-w + 5 + dxs[k]));
+                    sl.StartFigure(); sl.AddLine(G.F(-w), G.F(w - 5 + dxs[k]), G.F(w), G.F(w - 5 + dxs[k]));
+                    g.Stroke(sl, cols[k], 0.7, false);
+                }
+            }
+            // one hard strip of light across the foil
+            using (GraphicsPath shine = G.Polygon(new PointF[] { G.Pt(-w, 6), G.Pt(4, -w - 3), G.Pt(12, -w - 3), G.Pt(-w, 15) }))
+                g.Fill(shine, g.C(255, 255, 255, 0.26));
+            g.Restore();
+            g.Stroke(p, g.C(78, 6, 18, 0.7), 0.8, false);
+        }
+
+        static readonly double[] jag = { 0, -1.0, 0.7, -0.6, 1.1, -0.5, 0.8, -1.1, 0.4, -0.8, 1.0, -0.4, 0 };
+        static PointF[] tearPts;
+        static PointF[] Tear()
+        {
+            if (tearPts != null) return tearPts;
+            const double w = 23;
+            P a = new P(-w - 1, -4), b = new P(w + 1, -17);
+            tearPts = new PointF[13];
+            for (int i = 0; i <= 12; i++)
+            {
+                double k = i / 12.0;
+                tearPts[i] = G.Pt(a.X + (b.X - a.X) * k, a.Y + (b.Y - a.Y) * k + jag[i]);
+            }
+            return tearPts;
+        }
+
+        /// One piece of the pouch: above or below the tear, between x0 and x1.
+        static void Piece(G g, bool top, double x0, double x1, double lit, double edgeTo, bool shadow)
+        {
+            if (x1 - x0 <= 0.2) return;
+            const double w = 23;
+            PointF[] tear = Tear();
+            PointF[] cpts = new PointF[tear.Length + 2];
+            Array.Copy(tear, cpts, tear.Length);
+            cpts[tear.Length] = G.Pt(w + 3, top ? -40 : 40);
+            cpts[tear.Length + 1] = G.Pt(-w - 3, top ? -40 : 40);
+            using (GraphicsPath c = G.Polygon(cpts))
+            {
+                if (shadow)
+                {
+                    // the piece casts a soft shadow (offset 2, 5 and blur 7 device pixels, as on the Mac)
+                    float[] e;
+                    using (Matrix m = g.g.Transform) e = m.Elements;
+                    double det = e[0] * e[3] - e[1] * e[2];
+                    if (Math.Abs(det) > 1e-9)
+                    {
+                        double lx = (2 * e[3] - 5 * e[2]) / det, ly = (5 * e[0] - 2 * e[1]) / det;
+                        for (int k = 0; k < 3; k++)
+                        {
+                            double f = 0.55 + 0.45 * k;
+                            g.Save();
+                            g.Translate(lx * f, ly * f);
+                            g.ClipRect(x0, -60, x1 - x0, 120);
+                            g.Clip(c);
+                            g.Fill(PouchShape(), g.C(0, 0, 0, 0.4 / 3));
+                            g.Restore();
+                        }
+                    }
+                }
+                g.Save();
+                g.ClipRect(x0, -60, x1 - x0, 120);
+                g.Clip(c);
+                PouchArt(g);
+                if (lit > 0) g.Fill(PouchShape(), g.C(255, 255, 255, lit));
+                g.ClipRect(-60, -60, 60 + edgeTo, 120);
+                // the foil is silver inside: a thin light line shows on the torn edge
+                using (GraphicsPath edge = new GraphicsPath())
+                {
+                    edge.AddLines(tear);
+                    using (Pen pen = new Pen(g.C(246, 238, 238, 0.95), 1.1f)) { pen.LineJoin = LineJoin.Round; g.g.DrawPath(pen, edge); }
+                }
+                g.Restore();
+            }
+        }
+
+        /// The pouch comes. A tear runs across it on a slant, from the left edge up to the right. The part
+        /// that is already free folds toward the viewer. At the end the strip snaps off: three short
+        /// lines mark the snap. Then the condom comes out and the pouch falls.
+        void DrawPouch(G g)
+        {
+            if (!pouchT.HasValue) return;
+            double tau = t - pouchT.Value;
+            const double w = 23;
+            double grow = M.OpenEase(M.Clamp(tau / 0.22, 0, 1));
+            if (grow < 0.001) return;
+            double ripU = M.Clamp((tau - 0.3) / 0.55, 0, 1);
+            double rip = ripU * ripU * (0.4 + 0.6 * ripU);        // slow start, fast end, like a real tear
+            double away = Math.Max(0, tau - 0.85), fall = Math.Max(0, tau - 1.3);
+            P a = new P(-w - 1, -4), b = new P(w + 1, -17);
+            P front = new P(a.X + (b.X - a.X) * rip, a.Y + (b.Y - a.Y) * rip);
+            double slant = Math.Atan2(b.Y - a.Y, b.X - a.X);
+            g.Save();
+            g.Translate(home.X, home.Y); g.Scale(Z * grow, Z * grow);
+            double tug = rip > 0 && rip < 1 ? Math.Sin(tau * 52) * 0.035 * rip : 0;
+            double kick = away > 0 ? 0.13 * Math.Exp(-9 * away) * Math.Sin(38 * away) : 0;
+            // the body of the pouch
+            if (fall < 0.5)
+            {
+                g.Save();
+                g.Translate(-30 * fall, 330 * fall * fall); g.Rotate(-1.1 * fall + tug + kick);
+                double edge = away > 0 ? 40 : front.X;
+                g.Layer(1 - fall / 0.5, -60, -60, 120, 120, s => Piece(s, false, -40, 40, 0, edge, false));
+                g.Restore();
+            }
+            if (away <= 0)
+            {
+                // the strip: the part right of the tear front is still on the pouch
+                g.Save(); g.Rotate(tug);
+                Piece(g, true, front.X, 40, 0, -60, false);
+                g.Restore();
+            }
+            if (away < 0.38 && rip > 0)
+            {
+                // the free part folds toward the viewer: shorter along the tear, larger, it hangs down in front
+                double fore = 1 - 0.5 * rip, droop = -0.55 * rip, near = 1 + 0.10 * rip + 1.3 * away;
+                g.Save();
+                g.Translate(front.X - 26 * away, front.Y + 30 * away + 260 * away * away);
+                g.Rotate(droop - 3.2 * away + tug);
+                g.Scale(near, near);
+                g.Rotate(slant); g.Scale(fore, 1); g.Rotate(-slant);
+                g.Translate(-front.X, -front.Y);
+                double x1 = away > 0 ? 40 : front.X, lit = 0.16 * rip;
+                g.Layer(1 - away / 0.38, -60, -60, 120, 120, s => Piece(s, true, -40, x1, lit, 40, true));
+                g.Restore();
+            }
+            // the snap: three short lines at the place where the last piece lets go
+            if (away > 0 && away < 0.22)
+            {
+                double u = away / 0.22;
+                double[] wds = { 3, 1.6 };
+                Color[] cols = { g.C(30, 31, 36, 0.55 * (1 - u)), g.C(255, 255, 255, 1 - u) };
+                for (int k = 0; k < 2; k++)
+                {
+                    using (GraphicsPath lines = new GraphicsPath())
+                    {
+                        for (int i = -1; i <= 1; i++)
+                        {
+                            double ang = slant + i * 0.6, r0 = 4 + 7 * u;
+                            lines.StartFigure();
+                            lines.AddLine(G.Pt(b.X + Math.Cos(ang) * r0, b.Y + Math.Sin(ang) * r0),
+                                          G.Pt(b.X + Math.Cos(ang) * (r0 + 7), b.Y + Math.Sin(ang) * (r0 + 7)));
+                        }
+                        g.Stroke(lines, cols[k], wds[k], true);
+                    }
+                }
+            }
+            g.Restore();
+        }
+
+        public void Draw(G g)
+        {
+            // the field lights up
+            if (field.HasValue)
+            {
+                R r = field.Value;
+                double fadeIn = M.Clamp((t - fieldT) / 0.2, 0, 1);
+                double fadeOut = fieldOut.HasValue ? 1 - M.Clamp((t - fieldOut.Value) / 0.35, 0, 1) : 1;
+                double a = fadeIn * fadeOut;
+                double cr = fieldDone ? 84 : 255, cg = 214, cb = fieldDone ? 140 : 120;
+                R box = r.Inset(-3 * D, -3 * D);
+                double rad = Math.Min(9 * D, box.H / 2);
+                using (GraphicsPath path = G.RoundRect(box.X, box.Y, box.W, box.H, rad))
+                {
+                    g.Glow(path, 2 * D, 10 * D, g.C(cr, cg, cb, 0.95 * a), false);
+                    g.Stroke(path, g.C(cr, cg, cb, 0.95 * a), 2 * D, false);
+                    g.Stroke(path, g.C(255, 255, 255, 0.55 * a), 0.8 * D, false);
+                }
+            }
+            DrawCut(g);
+            DrawTrash(g, false);
+            // characters that are not in the film
+            if (load == Load.Source || load == Load.Swallow || load == Load.Gather)
+                foreach (Glyph gl in glyphs) DrawGlyph(g, gl, Z * 1.2, true, true);
+            if (load == Load.Pour)
+                foreach (Glyph gl in glyphs) if (gl.free) DrawGlyph(g, gl, Z * 1.2, true, true);
+            // the condom, with the characters in it
+            double shown = M.Clamp(alpha.x, 0, 1);
+            if (shown > 0.01)
+            {
+                double gs = 0, gq = 0;
+                if (gesture != null)
+                {
+                    double u = (t - gestureT) / gesture.dur;
+                    gs = gesture.Value(u, "scale"); gq = gesture.Value(u, "squash");
+                }
+                double s = Z * (scale.x + gs) * (1 + 0.012 * Math.Sin(t * 1.5)) * (0.86 + 0.14 * shown);
+                double q = M.Clamp(squash.x + gq, -0.25, 0.25);
+                g.Save();
+                if (clipY.HasValue) g.ClipRect(-100000, -100000, 200000, clipY.Value + 100000);
+                g.Translate(pos.X + shakeX, pos.Y + shakeY + Math.Sin(t * 1.35) * 2.6 * D * hover.x);
+                g.Rotate(lean.x + shakeRot + spin + tilt.x);
+                g.Scale(s * (1 + q), s * (1 - q));
+                double extra = Math.Max(0, stretch.x);
+                g.Layer(shown, -50, -50, 100, Math.Max(140, 80 + extra), DrawCondom);
+                g.Restore();
+            }
+            DrawPouch(g);
+            DrawTrash(g, true);
+        }
+    }
+
+    // ------------------------------------------------------------ Win32
+
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
+    [StructLayout(LayoutKind.Sequential)] struct SIZE { public int CX, CY; }
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BITMAPINFOHEADER
+    {
+        public uint biSize; public int biWidth, biHeight; public ushort biPlanes, biBitCount;
+        public uint biCompression, biSizeImage; public int biXPelsPerMeter, biYPelsPerMeter; public uint biClrUsed, biClrImportant;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] struct InputUnion { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public InputUnion u; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROCESSENTRY32
+    {
+        public uint dwSize, cntUsage, th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID, cntThreads, th32ParentProcessID;
+        public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
+    }
+
+    static class Native
+    {
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+        [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+        [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int flags);
+        [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+        [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+        [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int v);
+        [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr mon, int type, out uint dx, out uint dy);
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+        [DllImport("gdi32.dll")] public static extern bool GdiFlush();
+        [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
+        [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+        [DllImport("kernel32.dll")] public static extern bool AttachConsole(int pid);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool Process32FirstW(IntPtr snap, ref PROCESSENTRY32 e);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool Process32NextW(IntPtr snap, ref PROCESSENTRY32 e);
+        [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll")] public static extern bool GetProcessTimes(IntPtr h, out long c, out long e, out long k, out long u);
+
+        /// Screen pixels everywhere: UI Automation gives physical pixels to a per-monitor-aware process.
+        public static void MakeDpiAware()
+        {
+            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch (Exception) { }
+            try { if (SetProcessDpiAwareness(2) == 0) return; } catch (Exception) { }
+            try { SetProcessDPIAware(); } catch (Exception) { }
+        }
+        public static double PrimaryDpi()
+        {
+            try
+            {
+                IntPtr mon = MonitorFromPoint(new POINT(0, 0), 1);
+                uint dx, dy;
+                if (GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx > 0) return dx;
+            }
+            catch (Exception) { }
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX;
+        }
+        public static System.Windows.Rect Desktop()
+        {
+            return new System.Windows.Rect(GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79));
+        }
+        static INPUT Key(ushort vk, bool up)
+        {
+            INPUT i = new INPUT();
+            i.type = 1;
+            i.u.ki.wVk = vk;
+            i.u.ki.dwFlags = up ? 2u : 0u;
+            return i;
+        }
+        public static void SendKey(ushort vk, bool up) { Native.SendInput(1, new INPUT[] { Key(vk, up) }, Marshal.SizeOf(typeof(INPUT))); }
+        public static void SendMouse(uint flags)
+        {
+            INPUT i = new INPUT();
+            i.type = 0;
+            i.u.mi.dwFlags = flags;
+            Native.SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT)));
+        }
+    }
+
+    // ------------------------------------------------------------ stdout
+
+    static class Out
+    {
+        static Stream stdout;
+        /// A console window runs the command: attach to it, so that a person sees the output.
+        /// When Python reads the output, stdout is a pipe already and nothing changes.
+        public static void Init()
+        {
+            IntPtr h = Native.GetStdHandle(-11);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) Native.AttachConsole(-1);
+        }
+        public static void Raw(byte[] b)
+        {
+            if (stdout == null) stdout = Console.OpenStandardOutput();
+            stdout.Write(b, 0, b.Length);
+            stdout.Flush();
+        }
+        /// JSON with ASCII characters only (\uXXXX for the others), so each decoder reads it.
+        public static string Json(object o)
+        {
+            string json = new JavaScriptSerializer().Serialize(o);
+            StringBuilder sb = new StringBuilder(json.Length + 16);
+            foreach (char c in json)
+            {
+                if (c > 126) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+        public static void Emit(object o) { Raw(Encoding.ASCII.GetBytes(Json(o) + "\n")); }
+        public static void Err(string msg)
+        {
+            try
+            {
+                byte[] b = Encoding.UTF8.GetBytes(msg + "\n");
+                Stream s = Console.OpenStandardError();
+                s.Write(b, 0, b.Length); s.Flush();
+            }
+            catch (Exception) { }
+        }
+        public static SortedDictionary<string, object> Dict(params object[] kv)
+        {
+            SortedDictionary<string, object> d = new SortedDictionary<string, object>(StringComparer.Ordinal);
+            for (int i = 0; i + 1 < kv.Length; i += 2) d[(string)kv[i]] = kv[i + 1];
+            return d;
+        }
+    }
+
+    // ------------------------------------------------------------ UI Automation
+
+    class Field
+    {
+        public AutomationElement E;
+        public SortedDictionary<string, object> D;
+        public System.Windows.Rect Raw;
+    }
+
+    static class Ax
+    {
+        static readonly string[] webClasses = { "Chrome_WidgetWin_1", "Chrome_WidgetWin_0", "MozillaWindowClass" };
+        static readonly Condition fieldTypes = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox));
+
+        public static string Home()
+        {
+            string h = Environment.GetEnvironmentVariable("KEYCONDOM_HOME");
+            if (string.IsNullOrEmpty(h)) h = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".keycondom");
+            return h;
+        }
+        static string ClassOf(IntPtr h)
+        {
+            StringBuilder sb = new StringBuilder(256);
+            Native.GetClassName(h, sb, sb.Capacity);
+            return sb.ToString();
+        }
+        /// A browser or an Electron app: it builds its page tree only when a client asks for it.
+        static bool IsWebWindow(IntPtr h) { return Array.IndexOf(webClasses, ClassOf(h)) >= 0; }
+
+        static System.Windows.Rect WindowRect(IntPtr h)
+        {
+            RECT r;
+            if (h == IntPtr.Zero || !Native.GetWindowRect(h, out r)) return System.Windows.Rect.Empty;
+            return new System.Windows.Rect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+        }
+
+        static string ValueOf(AutomationElement e)
+        {
+            object vp;
+            try { if (e.TryGetCurrentPattern(ValuePattern.Pattern, out vp)) return ((ValuePattern)vp).Current.Value; }
+            catch (Exception) { }
+            return null;
+        }
+
+        public static bool IsEditable(AutomationElement e)
+        {
+            try
+            {
+                AutomationElement.AutomationElementInformation c = e.Current;
+                ControlType ct = c.ControlType;
+                if (ct != ControlType.Edit && ct != ControlType.Document && ct != ControlType.ComboBox) return false;
+                if (!c.IsEnabled) return false;
+                object vp;
+                if (e.TryGetCurrentPattern(ValuePattern.Pattern, out vp))
+                {
+                    try { return !((ValuePattern)vp).Current.IsReadOnly; } catch (Exception) { return true; }
+                }
+                return ct == ControlType.Edit;
+            }
+            catch (Exception) { return false; }
+        }
+
+        static string Role(AutomationElement e)
+        {
+            AutomationElement.AutomationElementInformation c = e.Current;
+            ControlType ct = c.ControlType;
+            if (ct == ControlType.Edit)
+            {
+                int h = c.NativeWindowHandle;
+                if (h != 0 && (Native.GetWindowLong(new IntPtr(h), -16) & 0x4) != 0) return "AXTextArea";   // ES_MULTILINE
+                return "AXTextField";
+            }
+            if (ct == ControlType.Document) return "AXTextArea";
+            if (ct == ControlType.ComboBox) return "AXComboBox";
+            string n = ct.ProgrammaticName;
+            int dot = n.LastIndexOf('.');
+            return "AX" + (dot >= 0 ? n.Substring(dot + 1) : n);
+        }
+
+        static void AddPart(List<string> parts, string s)
+        {
+            if (s == null) return;
+            s = s.Trim();
+            if (s.Length > 0 && !parts.Contains(s)) parts.Add(s);
+        }
+        /// Name / LabeledBy / HelpText; the AutomationId if there is no other. Never the value.
+        static string Label(AutomationElement e)
+        {
+            List<string> parts = new List<string>();
+            AutomationElement.AutomationElementInformation c = e.Current;
+            AddPart(parts, c.Name);
+            try { AutomationElement lb = c.LabeledBy; if (lb != null) AddPart(parts, lb.Current.Name); } catch (Exception) { }
+            AddPart(parts, c.HelpText);
+            if (parts.Count == 0) AddPart(parts, c.AutomationId);
+            // some apps give the text of the field as its name: such a part is left out
+            string v = ValueOf(e);
+            if (!string.IsNullOrEmpty(v)) parts.RemoveAll(s => s == v || (v.Length >= 6 && s.Contains(v)));
+            return string.Join(" / ", parts.ToArray());
+        }
+
+        /// The part of a frame that is on a screen and in its window. A window can hang off the screen.
+        static System.Windows.Rect Visible(System.Windows.Rect f, System.Windows.Rect win)
+        {
+            System.Windows.Rect r = f;
+            if (!win.IsEmpty) r.Intersect(win);
+            if (!r.IsEmpty) r.Intersect(Native.Desktop());
+            return r.IsEmpty || r.Width < 8 || r.Height < 4 ? f : r;
+        }
+
+        static Field Describe(AutomationElement e, System.Windows.Rect win)
+        {
+            System.Windows.Rect raw;
+            try { raw = e.Current.BoundingRectangle; } catch (Exception) { return null; }
+            if (raw.IsEmpty || double.IsInfinity(raw.Width) || double.IsNaN(raw.Width) || raw.Width <= 1 || raw.Height <= 1) return null;
+            System.Windows.Rect f = Visible(raw, win);
+            bool secure = false;
+            try { secure = e.Current.IsPassword; } catch (Exception) { }
+            Field fd = new Field();
+            fd.E = e; fd.Raw = raw;
+            fd.D = Out.Dict("x", f.X, "y", f.Y, "w", f.Width, "h", f.Height, "role", Role(e),
+                            "subrole", secure ? "AXSecureTextField" : "", "label", Label(e), "editable", IsEditable(e));
+            return fd;
+        }
+
+        static AutomationElement GetFocused()
+        {
+            try { return AutomationElement.FocusedElement; } catch (Exception) { return null; }
+        }
+        static AutomationElement Focused(IntPtr front)
+        {
+            AutomationElement e = GetFocused();
+            if ((e == null || !IsEditable(e)) && IsWebWindow(front))
+            {
+                Thread.Sleep(400);
+                AutomationElement again = GetFocused();
+                if (again != null) e = again;
+            }
+            return e;
+        }
+
+        static List<Field> Walk(AutomationElement win, System.Windows.Rect wr, out int webAreas, out int webLive)
+        {
+            webAreas = 0; webLive = 0;
+            List<Field> list = new List<Field>();
+            AutomationElementCollection all;
+            try { all = win.FindAll(TreeScope.Subtree, fieldTypes); } catch (Exception) { return list; }
+            foreach (AutomationElement e in all)
+            {
+                try
+                {
+                    AutomationElement.AutomationElementInformation c = e.Current;
+                    if (c.ControlType == ControlType.Document && (c.FrameworkId == "Chrome" || c.FrameworkId == "Gecko"))
+                    {
+                        webAreas++;
+                        if (TreeWalker.ControlViewWalker.GetFirstChild(e) != null) webLive++;
+                    }
+                    if (!c.IsKeyboardFocusable || !IsEditable(e)) continue;
+                    if (c.ControlType == ControlType.Edit)
+                    {
+                        // the text part of an editable combo box: the combo box is the field
+                        AutomationElement parent = TreeWalker.ControlViewWalker.GetParent(e);
+                        if (parent != null && parent.Current.ControlType == ControlType.ComboBox && IsEditable(parent)) continue;
+                    }
+                    Field f = Describe(e, wr);
+                    if (f != null) list.Add(f);
+                }
+                catch (Exception) { }
+            }
+            return list;
+        }
+
+        static List<Field> FindFields(IntPtr front)
+        {
+            List<Field> found = new List<Field>();
+            if (front == IntPtr.Zero) return found;
+            AutomationElement win;
+            try { win = AutomationElement.FromHandle(front); } catch (Exception) { return found; }
+            System.Windows.Rect wr = WindowRect(front);
+            int webAreas, webLive;
+            found = Walk(win, wr, out webAreas, out webLive);
+            if (IsWebWindow(front))
+            {
+                // A browser builds the page tree in the background after the first request.
+                // The address bar is there before the page fields are.
+                uint pid;
+                Native.GetWindowThreadProcessId(front, out pid);
+                string mark = Path.Combine(Home(), "woke-" + pid.ToString(CultureInfo.InvariantCulture));
+                bool woke = File.Exists(mark);
+                if (webLive == 0 && (!woke || webAreas > 0 || found.Count == 0))
+                {
+                    Thread.Sleep(400);
+                    found = Walk(win, wr, out webAreas, out webLive);
+                    int tries = 0;
+                    // first time for this app: wait for a page tree for 4 s at most; later only if an empty page is in view
+                    while (webLive == 0 && (webAreas > 0 || !woke) && tries < 11)
+                    {
+                        Thread.Sleep(350); found = Walk(win, wr, out webAreas, out webLive); tries++;
+                    }
+                    if (Environment.GetEnvironmentVariable("KEYCONDOM_DEBUG") != null)
+                        Out.Err("claw: web areas " + webAreas + ", with content " + webLive + ", tries " + tries + ", fields " + found.Count);
+                    if (webLive > 0) { Thread.Sleep(300); found = Walk(win, wr, out webAreas, out webLive); }   // the tree can still grow for a moment
+                    try { Directory.CreateDirectory(Home()); File.WriteAllBytes(mark, new byte[0]); } catch (Exception) { }
+                }
+            }
+            found.Sort((a, b) =>
+            {
+                double ay = (double)a.D["y"], by = (double)b.D["y"];
+                if (Math.Abs(ay - by) > 4) return ay.CompareTo(by);
+                return ((double)a.D["x"]).CompareTo((double)b.D["x"]);
+            });
+            return found;
+        }
+
+        static Field Pick(List<Field> fields, string sel)
+        {
+            int i;
+            if (int.TryParse(sel, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out i))
+                return i >= 1 && i <= fields.Count ? fields[i - 1] : null;
+            string want = sel.ToLowerInvariant();
+            foreach (Field f in fields) if (((string)f.D["label"]).ToLowerInvariant() == want) return f;
+            foreach (Field f in fields) if (((string)f.D["label"]).ToLowerInvariant().Contains(want)) return f;
+            return null;
+        }
+
+        static string AppName(int pid, out string exe)
+        {
+            exe = "";
+            try
+            {
+                Process p = Process.GetProcessById(pid);
+                string name = p.ProcessName;
+                exe = name + ".exe";
+                try
+                {
+                    string d = p.MainModule.FileVersionInfo.FileDescription;
+                    if (!string.IsNullOrEmpty(d) && d.Trim().Length > 0) name = d.Trim();
+                }
+                catch (Exception) { }
+                return name;
+            }
+            catch (Exception) { return ""; }
+        }
+
+        public static int CmdRect()
+        {
+            SortedDictionary<string, object> o = Out.Dict("trusted", true);
+            POINT m;
+            Native.GetCursorPos(out m);
+            o["mouse"] = Out.Dict("x", m.X, "y", m.Y);
+            o["focus"] = null;
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg != IntPtr.Zero)
+            {
+                uint pid;
+                Native.GetWindowThreadProcessId(fg, out pid);
+                string exe;
+                string name = AppName((int)pid, out exe);
+                o["front"] = Out.Dict("pid", (int)pid, "bundle", exe, "name", name);
+                AutomationElement f = Focused(fg);
+                if (f != null)
+                {
+                    Field d = Describe(f, WindowRect(fg));
+                    if (d != null) o["focus"] = d.D;
+                }
+            }
+            Out.Emit(o);
+            return 0;
+        }
+
+        public static int CmdFields()
+        {
+            List<object> list = new List<object>();
+            foreach (Field f in FindFields(Native.GetForegroundWindow())) list.Add(f.D);
+            Out.Emit(Out.Dict("trusted", true, "fields", list));
+            return 0;
+        }
+
+        public static int CmdFocus(string sel)
+        {
+            Field f = Pick(FindFields(Native.GetForegroundWindow()), sel);
+            if (f == null) { Out.Emit(Out.Dict("ok", false, "error", "no field matches")); return 0; }
+            string method = "uia";
+            try { f.E.SetFocus(); } catch (Exception) { }
+            Thread.Sleep(150);
+            System.Windows.Rect now = System.Windows.Rect.Empty;
+            AutomationElement fe = GetFocused();
+            try { if (fe != null) now = fe.Current.BoundingRectangle; } catch (Exception) { }
+            if (now.IsEmpty || !now.IntersectsWith(f.Raw) || now.Width > f.Raw.Width * 1.5 + 8)
+            {
+                method = "click";
+                double cx = (double)f.D["x"] + (double)f.D["w"] / 2, cy = (double)f.D["y"] + (double)f.D["h"] / 2;
+                POINT back;
+                Native.GetCursorPos(out back);
+                Native.SetCursorPos((int)Math.Round(cx), (int)Math.Round(cy));
+                Thread.Sleep(30);
+                Native.SendMouse(0x0002); Thread.Sleep(40); Native.SendMouse(0x0004);
+                Thread.Sleep(120);
+                Native.SetCursorPos(back.X, back.Y);
+            }
+            SortedDictionary<string, object> o = new SortedDictionary<string, object>(f.D, StringComparer.Ordinal);
+            o["ok"] = true; o["method"] = method;
+            Out.Emit(o);
+            return 0;
+        }
+
+        /// The only place a secret passes: raw UTF-8 on stdout, nothing else. It is never logged.
+        public static int CmdValue(string sel)
+        {
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return 2;
+            AutomationElement e;
+            if (sel == "focused") e = Focused(fg);
+            else { Field f = Pick(FindFields(fg), sel); e = f == null ? null : f.E; }
+            if (e == null) return 3;
+            string v = ValueOf(e);
+            if (string.IsNullOrEmpty(v))
+            {
+                object tp;
+                try
+                {
+                    if (e.TryGetCurrentPattern(TextPattern.Pattern, out tp))
+                    {
+                        string text = ((TextPattern)tp).DocumentRange.GetText(-1);
+                        if (!string.IsNullOrEmpty(text)) v = text;
+                    }
+                }
+                catch (Exception) { }
+            }
+            if (v == null) return 3;
+            Out.Raw(new UTF8Encoding(false).GetBytes(v));
+            return 0;
+        }
+
+        public static int PasteKey()
+        {
+            const ushort ctrl = 0x11, vkV = 0x56;
+            Native.SendKey(ctrl, false); Thread.Sleep(20);
+            Native.SendKey(vkV, false); Thread.Sleep(20);
+            Native.SendKey(vkV, true); Thread.Sleep(20);
+            Native.SendKey(ctrl, true); Thread.Sleep(20);
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------ clipboard and processes
+
+    static class Clip
+    {
+        static T Retry<T>(Func<T> f)
+        {
+            for (int i = 0; ; i++)
+            {
+                try { return f(); }
+                catch (ExternalException) { if (i >= 20) throw; Thread.Sleep(50); }
+            }
+        }
+        public static int Get()
+        {
+            string s = Retry(() => Clipboard.ContainsText(TextDataFormat.UnicodeText) ? Clipboard.GetText(TextDataFormat.UnicodeText) : "");
+            Out.Raw(new UTF8Encoding(false).GetBytes(s ?? ""));
+            return 0;
+        }
+        public static int Set()
+        {
+            MemoryStream ms = new MemoryStream();
+            Console.OpenStandardInput().CopyTo(ms);
+            string text = new UTF8Encoding(false).GetString(ms.ToArray());
+            if (text.Length > 0 && text[0] == '﻿') text = text.Substring(1);
+            if (text.Length == 0) return Clear();
+            DataObject d = new DataObject();
+            d.SetData(DataFormats.UnicodeText, text);
+            // a key stays out of the clipboard history (Win+V) and out of the cloud clipboard
+            d.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(new byte[] { 0, 0, 0, 0 }));
+            d.SetData("CanIncludeInClipboardHistory", new MemoryStream(BitConverter.GetBytes(0)));
+            d.SetData("CanUploadToCloudClipboard", new MemoryStream(BitConverter.GetBytes(0)));
+            Clipboard.SetDataObject(d, true, 20, 50);
+            return 0;
+        }
+        public static int Clear()
+        {
+            Retry(() => { Clipboard.Clear(); return 0; });
+            return 0;
+        }
+    }
+
+    static class Procs
+    {
+        static long Created(uint pid)
+        {
+            IntPtr h = Native.OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero) return 0;
+            long c, e, k, u;
+            bool ok = Native.GetProcessTimes(h, out c, out e, out k, out u);
+            Native.CloseHandle(h);
+            return ok ? c : 0;
+        }
+        /// The pid and its parents, up to the root. A parent pid that is younger than its child is a new
+        /// process with an old number: the chain stops there.
+        public static int Ancestors(string arg)
+        {
+            uint pid = uint.Parse(arg, CultureInfo.InvariantCulture);
+            Dictionary<uint, uint> parent = new Dictionary<uint, uint>();
+            IntPtr snap = Native.CreateToolhelp32Snapshot(2, 0);
+            if (snap != IntPtr.Zero && snap != new IntPtr(-1))
+            {
+                PROCESSENTRY32 e = new PROCESSENTRY32();
+                e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                if (Native.Process32FirstW(snap, ref e))
+                {
+                    do { parent[e.th32ProcessID] = e.th32ParentProcessID; } while (Native.Process32NextW(snap, ref e));
+                }
+                Native.CloseHandle(snap);
+            }
+            List<object> chain = new List<object>();
+            HashSet<uint> seen = new HashSet<uint>();
+            uint cur = pid;
+            long curTime = Created(cur);
+            while (cur != 0 && !seen.Contains(cur))
+            {
+                chain.Add((long)cur);
+                seen.Add(cur);
+                uint pp;
+                if (!parent.TryGetValue(cur, out pp) || pp == 0) break;
+                long pt = Created(pp);
+                if (pt != 0 && curTime != 0 && pt > curTime) break;
+                cur = pp; curTime = pt;
+            }
+            Out.Emit(chain);
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------ the overlay
+
+    /// A click-through, topmost, layered window with per-pixel alpha. It covers only the box of the
+    /// animation and moves with it, so that each frame copies few pixels.
+    class LayerWin : NativeWindow
+    {
+        IntPtr memDC, dib, oldBmp;
+        int capW, capH;
+        Bitmap bmp;
+        Graphics gfx;
+
+        public LayerWin(int x, int y)
+        {
+            CreateParams cp = new CreateParams();
+            cp.Caption = "Key Condom";
+            cp.X = x; cp.Y = y; cp.Width = 1; cp.Height = 1;
+            cp.Style = unchecked((int)0x80000000);                                       // WS_POPUP
+            cp.ExStyle = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000 | 0x00000008; // LAYERED TRANSPARENT TOOLWINDOW NOACTIVATE TOPMOST
+            CreateHandle(cp);
+            memDC = Native.CreateCompatibleDC(IntPtr.Zero);
+            Native.ShowWindow(Handle, 4);                                                // SW_SHOWNOACTIVATE
+        }
+
+        public void Raise()
+        {
+            Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010);   // TOPMOST, no move, no size, no activate
+        }
+
+        void Ensure(int w, int h)
+        {
+            if (w <= capW && h <= capH && dib != IntPtr.Zero) return;
+            int nw = Math.Max(w, capW), nh = Math.Max(h, capH);
+            nw = (nw + 63) / 64 * 64; nh = (nh + 63) / 64 * 64;
+            if (gfx != null) { gfx.Dispose(); gfx = null; }
+            if (bmp != null) { bmp.Dispose(); bmp = null; }
+            if (dib != IntPtr.Zero) { Native.SelectObject(memDC, oldBmp); Native.DeleteObject(dib); dib = IntPtr.Zero; }
+            BITMAPINFOHEADER bi = new BITMAPINFOHEADER();
+            bi.biSize = 40; bi.biWidth = nw; bi.biHeight = -nh; bi.biPlanes = 1; bi.biBitCount = 32;
+            IntPtr bits;
+            dib = Native.CreateDIBSection(memDC, ref bi, 0, out bits, IntPtr.Zero, 0);
+            if (dib == IntPtr.Zero) throw new OutOfMemoryException("CreateDIBSection " + nw + "x" + nh);
+            oldBmp = Native.SelectObject(memDC, dib);
+            bmp = new Bitmap(nw, nh, nw * 4, PixelFormat.Format32bppPArgb, bits);
+            gfx = Graphics.FromImage(bmp);
+            capW = nw; capH = nh;
+        }
+
+        public void Render(Sim sim, System.Windows.Rect desk)
+        {
+            R e = sim.Extent();
+            int x0 = (int)Math.Floor(M.Clamp(e.MinX - 2, desk.Left, desk.Right));
+            int y0 = (int)Math.Floor(M.Clamp(e.MinY - 2, desk.Top, desk.Bottom));
+            int x1 = (int)Math.Ceiling(M.Clamp(e.MaxX + 2, desk.Left, desk.Right));
+            int y1 = (int)Math.Ceiling(M.Clamp(e.MaxY + 2, desk.Top, desk.Bottom));
+            int w = Math.Max(1, x1 - x0), h = Math.Max(1, y1 - y0);
+            Ensure(w, h);
+            gfx.ResetTransform();
+            gfx.ResetClip();
+            gfx.CompositingMode = CompositingMode.SourceCopy;
+            using (SolidBrush clear = new SolidBrush(Color.Transparent)) gfx.FillRectangle(clear, 0, 0, w, h);
+            gfx.CompositingMode = CompositingMode.SourceOver;
+            gfx.SetClip(new Rectangle(0, 0, w, h));
+            G g = new G(gfx, w, h);
+            g.Translate(-x0, -y0);
+            sim.Draw(g);
+            gfx.Flush(FlushIntention.Sync);
+            Native.GdiFlush();
+            POINT dst = new POINT(x0, y0), src = new POINT(0, 0);
+            SIZE size = new SIZE(); size.CX = w; size.CY = h;
+            BLENDFUNCTION bf = new BLENDFUNCTION(); bf.BlendOp = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = 1;
+            Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref dst, ref size, memDC, ref src, 0, ref bf, 2);
+        }
+    }
+
+    static class Overlay
+    {
+        static string pidFile, logFile;
+
+        static bool Alive(int pid)
+        {
+            try
+            {
+                Process p = Process.GetProcessById(pid);
+                return !p.HasExited && string.Equals(p.ProcessName, Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return false; }
+        }
+        static void Log(Exception ex)
+        {
+            try { File.AppendAllText(logFile, DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + " " + ex + "\n"); } catch (Exception) { }
+        }
+        static void Quit()
+        {
+            try
+            {
+                if (File.ReadAllText(pidFile).Trim() == Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture)) File.Delete(pidFile);
+            }
+            catch (Exception) { }
+            Environment.Exit(0);
+        }
+        static string SafeName(string id)
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in id ?? "") if (char.IsLetterOrDigit(c) || c == '_' || c == '-' || c == '.') sb.Append(c);
+            string s = sb.ToString().Trim('.');
+            return s.Length == 0 ? "0" : s;
+        }
+        static string Str(Dictionary<string, object> c, string k) { object o; return c.TryGetValue(k, out o) ? o as string : null; }
+        static double? Num(Dictionary<string, object> c, string k)
+        {
+            object o;
+            if (!c.TryGetValue(k, out o) || o == null || o is string || o is bool) return null;
+            try { return Convert.ToDouble(o, CultureInfo.InvariantCulture); } catch (Exception) { return null; }
+        }
+
+        static void Poll(Sim sim, string inDir)
+        {
+            string[] files;
+            try { files = Directory.GetFiles(inDir, "*.json"); } catch (Exception) { return; }
+            Array.Sort(files, StringComparer.Ordinal);
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            foreach (string file in files)
+            {
+                Dictionary<string, object> c = null;
+                try { c = js.DeserializeObject(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>; } catch (Exception) { }
+                try { File.Delete(file); } catch (Exception) { }
+                if (c == null) continue;
+                string op = Str(c, "op");
+                string key = Str(c, "name") ?? "key";
+                double? x = Num(c, "x"), y = Num(c, "y"), len = Num(c, "len");
+                int count = len.HasValue ? (int)len.Value : 20;
+                switch (op)
+                {
+                    case "grab":
+                        R? at = null;
+                        if (x.HasValue && y.HasValue) at = new R(x.Value, y.Value, Num(c, "w") ?? 28, Num(c, "h") ?? 28);
+                        sim.Grab(key, at, count);
+                        break;
+                    case "put":
+                        if (!x.HasValue || !y.HasValue) continue;
+                        sim.held.Add(key);
+                        sim.Put(SafeName(Str(c, "id") ?? "0"), new R(x.Value, y.Value, Num(c, "w") ?? 0, Num(c, "h") ?? 0), count);
+                        break;
+                    case "drop":
+                        sim.Drop(key);
+                        break;
+                    case "quit":
+                        Quit();
+                        break;
+                }
+            }
+        }
+
+        public static int Run()
+        {
+            string spool = Path.Combine(Ax.Home(), "claw");
+            string inDir = Path.Combine(spool, "in"), outDir = Path.Combine(spool, "out");
+            Directory.CreateDirectory(inDir);
+            Directory.CreateDirectory(outDir);
+            pidFile = Path.Combine(spool, "pid");
+            logFile = Path.Combine(spool, "daemon.log");
+            int me = Process.GetCurrentProcess().Id;
+            try
+            {
+                int old = int.Parse(File.ReadAllText(pidFile).Trim(), CultureInfo.InvariantCulture);
+                if (old != me && Alive(old)) return 0;
+            }
+            catch (Exception) { }
+            File.WriteAllText(pidFile, me.ToString(CultureInfo.InvariantCulture));
+
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (s, e) => { Log(e.Exception); Quit(); };
+
+            Sim.D = Native.PrimaryDpi() / 96.0;
+            Sim.Z = 1.5 * Sim.D;
+            System.Windows.Rect desk = Native.Desktop();
+            int primaryW = Native.GetSystemMetrics(0);
+            Sim sim = new Sim(new P(primaryW - 110 * Sim.D, 130 * Sim.D));
+            sim.seed = (ulong)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds | 1UL;
+            sim.onContact = id =>
+            {
+                try { File.WriteAllBytes(Path.Combine(outDir, SafeName(id)), new byte[0]); } catch (Exception ex) { Log(ex); }
+            };
+            LayerWin win = new LayerWin((int)desk.Left, (int)desk.Top);
+            Native.timeBeginPeriod(1);
+
+            Stopwatch clock = Stopwatch.StartNew();
+            double last = 0;
+            int tick = 0;
+            System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+            timer.Interval = 15;
+            timer.Tick += delegate
+            {
+                try
+                {
+                    tick++;
+                    if (tick % 3 == 0) Poll(sim, inDir);
+                    if (tick % 120 == 0) win.Raise();
+                    if (!sim.Busy && tick % 2 == 1) return;   // 30 Hz at rest
+                    double now = clock.Elapsed.TotalSeconds;
+                    double dt = Math.Min(now - last, 0.05);
+                    last = now;
+                    while (dt > 1e-6) { double h = Math.Min(dt, 1.0 / 120); sim.Advance(h); dt -= h; }
+                    win.Render(sim, desk);
+                    if ((sim.done && sim.steps.Count == 0) || now > 3 * 3600) Quit();
+                }
+                catch (Exception ex) { Log(ex); Quit(); }
+            };
+            timer.Start();
+            Application.Run();
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------ test sheets (no window)
+
+    static class Frames
+    {
+        static void DrawField(G g, R r, bool dark)
+        {
+            using (GraphicsPath p = G.RoundRect(r.X, r.Y, r.W, r.H, 6))
+            {
+                g.Fill(p, dark ? g.C(52, 54, 62) : g.C(255, 255, 255));
+                g.Stroke(p, dark ? g.C(80, 82, 92) : g.C(200, 200, 206), 1, false);
+            }
+        }
+
+        public static int Run(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            const double tw = 400, th = 330, z = 2;
+            R source = new R(24, 150, 260, 26), field = new R(60, 282, 200, 34);
+            double[] times = { 0.9, 1.9, 2.25, 2.5, 2.68, 2.8, 2.92, 3.02, 3.1, 3.22, 3.5, 3.8, 4.3, 6.75, 6.95, 7.15, 7.45, 9.7, 10.05, 10.5 };
+            Sim sim = new Sim(new P(330, 80));
+            double contact = -1;
+            sim.onContact = id => { contact = sim.t; };
+            sim.Grab("demo", source, 20);
+            string sheet = Path.Combine(dir, "sheet.png"), close = Path.Combine(dir, "close.png");
+            using (Bitmap bmp = new Bitmap((int)(tw * 5 * z), (int)(th * 4 * z), PixelFormat.Format32bppPArgb))
+            using (Graphics gr = Graphics.FromImage(bmp))
+            {
+                G g = new G(gr, bmp.Width, bmp.Height);
+                g.Scale(z, z);
+                int next = 0;
+                bool putSent = false;
+                while (next < times.Length)
+                {
+                    if (sim.t >= 5.6 && !putSent) { sim.Put("1", field, 20); sim.Drop("demo"); putSent = true; }
+                    sim.Advance(1.0 / 120);
+                    if (sim.t < times[next]) continue;
+                    int col = next % 5, row = next / 5;
+                    bool dark = (next / 5) % 2 == 1;
+                    g.Save();
+                    g.Translate(col * tw, row * th);
+                    g.ClipRect(0, 0, tw, th);
+                    g.FillRect(0, 0, tw, th, dark ? g.C(30, 31, 36) : g.C(244, 244, 246));
+                    DrawField(g, field, dark);
+                    DrawField(g, source, dark);
+                    sim.Draw(g);
+                    g.Restore();
+                    next++;
+                }
+                bmp.Save(sheet, ImageFormat.Png);
+            }
+
+            // close view: full at rest, in a shake, in the flip
+            using (Bitmap bmp = new Bitmap(1600, 640, PixelFormat.Format32bppPArgb))
+            using (Graphics gr = Graphics.FromImage(bmp))
+            {
+                G c = new G(gr, bmp.Width, bmp.Height);
+                Color[] bgs = { c.C(244, 244, 246), c.C(58, 110, 190), c.C(30, 31, 36), c.C(244, 244, 246) };
+                for (int i = 0; i < 4; i++) c.FillRect(i * 400, 0, 400, 640, bgs[i]);
+                c.Scale(3, 3);
+                for (int i = 0; i < 4; i++)
+                {
+                    Sim s = new Sim(new P(66 + i * 133.3, 80));
+                    s.alpha.x = 1; s.alpha.to = 1; s.seed = (ulong)(77 + i * 13);
+                    s.ShowWrapped(20);
+                    if (i == 1) { s.shakeRot = 0.28; s.bend.x = -11; s.bend2.x = 4; s.act = 1; s.flutter = 2; }
+                    if (i == 3)
+                    {
+                        s.evert = 0.3; s.bend.x = 5; s.act = 0.8; s.load = Sim.Load.Pour; s.loadT = 0;
+                        foreach (Glyph gl in s.glyphs) gl.delay = 9;
+                        s.Advance(1.0 / 120); s.Advance(1.0 / 120);
+                    }
+                    s.Draw(c);
+                }
+                bmp.Save(close, ImageFormat.Png);
+            }
+            Out.Raw(Encoding.ASCII.GetBytes("contact at " + contact.ToString("0.###", CultureInfo.InvariantCulture) + " s; wrote " + sheet + " and " + close + "\n"));
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------ main
+
+    static class Program
+    {
+        [STAThread]
+        static int Main(string[] args)
+        {
+            Native.MakeDpiAware();
+            string cmd = args.Length > 0 ? args[0] : "";
+            if (cmd != "daemon") Out.Init();
+            try
+            {
+                switch (cmd)
+                {
+                    case "daemon": return Overlay.Run();
+                    case "rect": return Ax.CmdRect();
+                    case "fields": return Ax.CmdFields();
+                    case "focus": if (args.Length > 1) return Ax.CmdFocus(args[1]); break;
+                    case "value": if (args.Length > 1) return Ax.CmdValue(args[1]); break;
+                    case "pastekey": return Ax.PasteKey();
+                    case "trust": Out.Emit(Out.Dict("trusted", true)); return 0;
+                    case "clipget": return Clip.Get();
+                    case "clipset": return Clip.Set();
+                    case "clipclear": return Clip.Clear();
+                    case "ancestors": if (args.Length > 1) return Procs.Ancestors(args[1]); break;
+                    case "frames": if (args.Length > 1) return Frames.Run(args[1]); break;
+                }
+            }
+            catch (Exception e)
+            {
+                Out.Err("claw: " + e.GetType().Name + ": " + e.Message);
+                return 1;
+            }
+            Out.Err("usage: claw daemon|rect|fields|focus <sel>|value <sel>|pastekey|trust|clipget|clipset|clipclear|ancestors <pid>|frames <dir>");
+            return 64;
+        }
+    }
+}

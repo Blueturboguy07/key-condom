@@ -1,0 +1,55 @@
+name: windows
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build claw.exe and the test window (.NET Framework csc)
+        shell: cmd
+        run: windows\build.cmd test
+      - name: Draw the animation sheet (claw frames)
+        run: python windows/test_claw.py frames
+      - name: Helper commands on a test window
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py helper
+      - name: Overlay over the test window
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py overlay
+      - name: End to end through keycondom.py
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py e2e
+      - name: Package dist/key-condom-windows.zip
+        shell: pwsh
+        run: |
+          $items = @("claw.exe", "keycondom.py", "publik.py", "skills")
+          if (Test-Path install.cmd) { $items += "install.cmd" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path $items -DestinationPath dist/key-condom-windows.zip -Force
+          Get-Item dist/key-condom-windows.zip
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: sheet
+          path: |
+            out/sheet.png
+            out/close.png
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: grab
+          path: |
+            out/grab*.png
+            out/put.png
+            out/bin.png
+            out/e2e-*.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: key-condom-windows
+          path: dist/key-condom-windows.zip
