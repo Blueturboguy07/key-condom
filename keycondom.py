@@ -374,7 +374,7 @@ def gate():
     if not ok:
         gate_save(claimed_at=0)
         die("Sign in with publik first. Run: keycondom login\n"
-            "A sign-in window opens for the person at this computer. Give the command 10 minutes. "
+            "The sign-in opens for the person at this computer. Give the command 10 minutes. "
             "Then run your command again.", 3)
     gate_save(claimed_at=time.time())
     count_use(publik)
