@@ -1,0 +1,61 @@
+name: mac
+on:
+  push:
+    paths-ignore: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+jobs:
+  outcome:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          swiftc -O claw.swift -o claw
+          ./build-app.sh
+          ./claw frames out && ls out
+      - name: Outcome test (fake token, local page)
+        run: |
+          set -x
+          mkdir -p shots
+          python3 test/serve.py 8765 "$PWD/result.json" &
+          sleep 1
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --no-first-run --no-default-browser-check \
+            --user-data-dir="$RUNNER_TEMP/chrome" --window-position=80,60 --window-size=1000,700 "http://127.0.0.1:8765/" &
+          sleep 12
+          osascript -e 'tell application "Google Chrome" to activate'
+          sleep 2
+          ./claw trust
+          ./keycondom.py fields || { sleep 5; ./keycondom.py fields; }
+          ( for i in $(seq 1 14); do screencapture -x "shots/grab$i.png"; sleep 0.3; done ) &
+          ./keycondom.py grab dash --field "Access token"
+          wait
+          ./keycondom.py list
+          sleep 3
+          osascript -e 'tell application "Google Chrome" to activate'
+          sleep 1
+          ( for i in $(seq 1 10); do screencapture -x "shots/paste$i.png"; sleep 0.3; done ) &
+          ./keycondom.py paste dash --field "Token to debug" --burn | tee paste.txt
+          wait
+          sleep 1
+          cat result.json
+          python3 -c 'import json; r=json.load(open("result.json")); assert r["match"] and r["len"]==52, r; print("OUTCOME PASS: the target field holds the token,", r["len"], "characters")'
+          grep -q "The clipboard is clear" paste.txt
+          test -z "$(pbpaste)" && echo "clipboard is empty"
+          ./keycondom.py list
+      - name: Add to agents (fake home)
+        run: |
+          export HOME="$RUNNER_TEMP/home" KEYCONDOM_HOME="$RUNNER_TEMP/home/.keycondom"; mkdir -p "$HOME"
+          python3 "dist/Key Condom.app/Contents/Resources/keycondom.py" integrate --claude --codex
+          test -f "$HOME/.claude/skills/key-condom/SKILL.md" && test -f "$HOME/.codex/skills/key-condom/SKILL.md"
+          KEYCONDOM_NO_CLAW=1 "$HOME/.local/bin/keycondom" list
+      - name: Package
+        run: cd dist && ditto -c -k --keepParent "Key Condom.app" key-condom-mac.zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac
+          path: |
+            shots
+            out
+            dist/key-condom-mac.zip

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Key Condom test dashboard</title>
+<style>body{font:15px -apple-system,Segoe UI,sans-serif;margin:40px;max-width:640px}label{display:block;margin:22px 0 6px;font-weight:600}
+input{width:100%;font:14px ui-monospace,Menlo,Consolas,monospace;padding:9px;border:1px solid #bbb;border-radius:7px}#state{margin-top:22px;color:#555}</style></head>
+<body><h1>Test dashboard</h1><p>All values on this page are fake.</p>
+<label for="src">Access token</label><input id="src" aria-label="Access token" value="FAKE-EAAB-0000-test-token-not-real-1234567890-abcdef" readonly>
+<label for="dst">Token to debug</label><input id="dst" aria-label="Token to debug" placeholder="Paste the token here">
+<p id="state">Target: empty</p>
+<script>
+const src = document.getElementById("src"), dst = document.getElementById("dst"), state = document.getElementById("state");
+function report() {
+  const ok = dst.value === src.value;
+  state.textContent = "Target: " + dst.value.length + " characters. " + (ok ? "MATCH" : "no match");
+  fetch("/result?len=" + dst.value.length + "&match=" + (ok ? 1 : 0)).catch(() => {});   // a length and a yes/no only
+}
+dst.addEventListener("input", report);
+</script></body></html>
