@@ -324,37 +324,116 @@ namespace KeyCondom
             }
         }
 
-        /// A soft shadow under `p`. As in CoreGraphics the offset and the blur are in device pixels.
-        public void Shadow(GraphicsPath p, double dx, double dy, double blur, Color c)
+        /// One box blur pass over an alpha mask, along x or y. Outside the mask the alpha is 0.
+        static void Box(float[] src, float[] dst, int w, int h, int r, bool alongX)
         {
-            if (c.A == 0) return;
-            float[] e;
-            using (Matrix m = g.Transform) e = m.Elements;
-            double det = e[0] * e[3] - e[1] * e[2];
-            if (Math.Abs(det) < 1e-9) return;
-            double lx = (dx * e[3] - dy * e[2]) / det, ly = (dy * e[0] - dx * e[1]) / det;
-            double bl = blur / Math.Sqrt(Math.Abs(det));
-            GraphicsState s = g.Save();
-            g.TranslateTransform(F(lx), F(ly));
-            using (SolidBrush b = new SolidBrush(Color.FromArgb(c.A / 2, c))) g.FillPath(b, p);
-            for (int i = 4; i >= 1; i--)
+            float inv = 1f / (2 * r + 1);
+            int n = alongX ? w : h, lines = alongX ? h : w, step = alongX ? 1 : w, next = alongX ? w : 1;
+            for (int l = 0; l < lines; l++)
             {
-                using (Pen pen = new Pen(Color.FromArgb(Math.Max(1, c.A / 8), c), F(bl * i / 2)))
+                int b0 = l * next;
+                float acc = 0;
+                for (int i = 0; i <= r && i < n; i++) acc += src[b0 + i * step];
+                for (int i = 0; i < n; i++)
                 {
-                    pen.LineJoin = LineJoin.Round;
-                    g.DrawPath(pen, p);
+                    dst[b0 + i * step] = acc * inv;
+                    int add = i + r + 1, sub = i - r;
+                    if (add < n) acc += src[b0 + add * step];
+                    if (sub >= 0) acc -= src[b0 + sub * step];
                 }
             }
-            g.Restore(s);
+        }
+
+        /// A soft shadow of `p` (seen through the clips `clipRect` and `clipPath`, if given), as CGContext.setShadow
+        /// makes it: offset and Gaussian blur in device pixels (times the screen scale). The shadow is a blurred
+        /// mask: three box blur passes are near a Gaussian with sigma = blur / 2.
+        public void Shadow(GraphicsPath p, double dx, double dy, double blur, Color c, RectangleF? clipRect = null, GraphicsPath clipPath = null)
+        {
+            if (c.A == 0) return;
+            dx *= Sim.D; dy *= Sim.D; blur *= Sim.D;
+            using (Matrix m = g.Transform)
+            {
+                RectangleF b = p.GetBounds(m);
+                int pad = (int)Math.Ceiling(blur * 1.5) + 2;
+                int bx = Math.Max(0, (int)Math.Floor(b.Left + dx) - pad), by = Math.Max(0, (int)Math.Floor(b.Top + dy) - pad);
+                int ex = Math.Min(surfW, (int)Math.Ceiling(b.Right + dx) + pad), ey = Math.Min(surfH, (int)Math.Ceiling(b.Bottom + dy) + pad);
+                int bw = ex - bx, bh = ey - by;
+                if (bw <= 0 || bh <= 0 || (long)bw * bh > 4000000) return;
+                using (Bitmap bmp = new Bitmap(bw, bh, PixelFormat.Format32bppPArgb))
+                {
+                    using (Graphics mg = Graphics.FromImage(bmp))
+                    {
+                        mg.SmoothingMode = SmoothingMode.AntiAlias;
+                        mg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        m.Translate(F(dx - bx), F(dy - by), MatrixOrder.Append);
+                        mg.Transform = m;
+                        if (clipRect.HasValue) mg.IntersectClip(clipRect.Value);
+                        if (clipPath != null) mg.SetClip(clipPath, CombineMode.Intersect);
+                        using (SolidBrush br = new SolidBrush(Color.Black)) mg.FillPath(br, p);
+                    }
+                    Rectangle all = new Rectangle(0, 0, bw, bh);
+                    BitmapData d = bmp.LockBits(all, ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
+                    try
+                    {
+                        int stride = d.Stride;
+                        byte[] px = new byte[stride * bh];
+                        Marshal.Copy(d.Scan0, px, 0, px.Length);
+                        float[] a = new float[bw * bh], tmp = new float[bw * bh];
+                        for (int y = 0; y < bh; y++)
+                            for (int x = 0; x < bw; x++) a[y * bw + x] = px[y * stride + x * 4 + 3];
+                        double sigma = blur / 2;
+                        if (sigma >= 0.5)
+                        {
+                            int r = Math.Max(1, (int)Math.Round((Math.Sqrt(12 * sigma * sigma / 3 + 1) - 1) / 2));
+                            for (int k = 0; k < 3; k++) { Box(a, tmp, bw, bh, r, true); Box(tmp, a, bw, bh, r, false); }
+                        }
+                        for (int y = 0; y < bh; y++)
+                        {
+                            for (int x = 0; x < bw; x++)
+                            {
+                                float al = a[y * bw + x] / 255f * c.A;     // premultiplied color
+                                int o = y * stride + x * 4;
+                                px[o] = (byte)Math.Min(255, c.B * al / 255f + 0.5f);
+                                px[o + 1] = (byte)Math.Min(255, c.G * al / 255f + 0.5f);
+                                px[o + 2] = (byte)Math.Min(255, c.R * al / 255f + 0.5f);
+                                px[o + 3] = (byte)Math.Min(255, al + 0.5f);
+                            }
+                        }
+                        Marshal.Copy(px, 0, d.Scan0, px.Length);
+                    }
+                    finally { bmp.UnlockBits(d); }
+                    GraphicsState s = g.Save();
+                    // as in CoreGraphics, the clip also cuts the shadow (GDI+ keeps the clip in device space)
+                    if (clipRect.HasValue) g.IntersectClip(clipRect.Value);
+                    if (clipPath != null) g.SetClip(clipPath, CombineMode.Intersect);
+                    g.ResetTransform();
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    g.DrawImage(bmp, new Rectangle(bx, by, bw, bh), 0, 0, bw, bh, GraphicsUnit.Pixel);
+                    g.Restore(s);
+                }
+            }
         }
 
         /// A soft glow round a line (a shadow with no offset under a stroke). The blur is in device pixels.
         public void Glow(GraphicsPath p, double width, double blur, Color c, bool round)
         {
             if (c.A == 0) return;
+            if (blur * Sim.D >= 3)
+            {
+                // a wide glow: the blurred shadow of the stroke itself
+                using (GraphicsPath wide = (GraphicsPath)p.Clone())
+                using (Pen pen = MakePen(Color.Black, width, round))
+                {
+                    wide.Widen(pen);
+                    wide.FillMode = FillMode.Winding;
+                    Shadow(wide, 0, 0, blur, c);
+                }
+                return;
+            }
             double s = DevScale();
             if (s < 1e-9) return;
-            double bl = blur / s;
+            double bl = blur * Sim.D / s;
             for (int i = 3; i >= 1; i--)
                 using (Pen pen = MakePen(Color.FromArgb(Math.Max(1, c.A / 5), c), width + bl * i * 0.7, round)) g.DrawPath(pen, p);
         }
@@ -1354,27 +1433,8 @@ namespace KeyCondom
             cpts[tear.Length + 1] = G.Pt(-w - 3, top ? -40 : 40);
             using (GraphicsPath c = G.Polygon(cpts))
             {
-                if (shadow)
-                {
-                    // the piece casts a soft shadow (offset 2, 5 and blur 7 device pixels, as on the Mac)
-                    float[] e;
-                    using (Matrix m = g.g.Transform) e = m.Elements;
-                    double det = e[0] * e[3] - e[1] * e[2];
-                    if (Math.Abs(det) > 1e-9)
-                    {
-                        double lx = (2 * e[3] - 5 * e[2]) / det, ly = (5 * e[0] - 2 * e[1]) / det;
-                        for (int k = 0; k < 3; k++)
-                        {
-                            double f = 0.55 + 0.45 * k;
-                            g.Save();
-                            g.Translate(lx * f, ly * f);
-                            g.ClipRect(x0, -60, x1 - x0, 120);
-                            g.Clip(c);
-                            g.Fill(PouchShape(), g.C(0, 0, 0, 0.4 / 3));
-                            g.Restore();
-                        }
-                    }
-                }
+                // the piece casts a soft shadow (offset 2, 5 and blur 7 device pixels, as on the Mac)
+                if (shadow) g.Shadow(PouchShape(), 2, 5, 7, g.C(0, 0, 0, 0.4), new RectangleF(G.F(x0), -60f, G.F(x1 - x0), 120f), c);
                 g.Save();
                 g.ClipRect(x0, -60, x1 - x0, 120);
                 g.Clip(c);
@@ -1479,7 +1539,7 @@ namespace KeyCondom
                 double rad = Math.Min(9 * D, box.H / 2);
                 using (GraphicsPath path = G.RoundRect(box.X, box.Y, box.W, box.H, rad))
                 {
-                    g.Glow(path, 2 * D, 10 * D, g.C(cr, cg, cb, 0.95 * a), false);
+                    g.Glow(path, 2 * D, 10, g.C(cr, cg, cb, 0.95 * a), false);
                     g.Stroke(path, g.C(cr, cg, cb, 0.95 * a), 2 * D, false);
                     g.Stroke(path, g.C(255, 255, 255, 0.55 * a), 0.8 * D, false);
                 }
