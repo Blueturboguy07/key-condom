@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Key Condom: move an API key from A to B. The agent never sees the key.
 
-The key goes from the clipboard (or stdin) into the macOS Keychain.
+The key goes from the clipboard (or stdin) into the macOS Keychain, or on Windows
+into a file that Windows encrypts for this user account (DPAPI).
 Each command prints the name and the length of the key only.
-Standard library only. macOS only.
+Standard library only. macOS and Windows.
 """
 import argparse
 import base64
@@ -22,7 +23,12 @@ HOME = Path(os.environ.get("KEYCONDOM_HOME", str(Path.home() / ".keycondom")))
 INDEX = HOME / "index.json"
 DEFAULT_TTL_MIN = 15
 CLIP_CLEAR_S = 30
-CLAW = Path(__file__).resolve().parent / "claw"
+WIN = sys.platform == "win32"
+CLAW = Path(__file__).resolve().parent / ("claw.exe" if WIN else "claw")
+PASTE_KEY = "Ctrl+V" if WIN else "Cmd+V"
+# a helper process that lives after this command ends, with no console window
+DETACHED = {"creationflags": 0x08000000 | 0x00000200} if WIN else {"start_new_session": True}
+QUIET = {"creationflags": 0x08000000} if WIN else {}
 SPOOL = HOME / "claw"
 EDITABLE = ("AXTextField", "AXTextArea", "AXComboBox", "AXSearchField")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -36,7 +42,36 @@ def die(msg, code=1):
 
 # ---------- keychain ----------
 
+def _dpapi(data, protect):
+    """Windows encrypts / decrypts for the signed-in user account. Another account cannot read it."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("p", ctypes.POINTER(ctypes.c_char))]
+
+    src = Blob(len(data), ctypes.cast(ctypes.create_string_buffer(data, len(data)), ctypes.POINTER(ctypes.c_char)))
+    out = Blob()
+    fn = ctypes.windll.crypt32.CryptProtectData if protect else ctypes.windll.crypt32.CryptUnprotectData
+    if not fn(ctypes.byref(src), None, None, None, None, 0, ctypes.byref(out)):
+        return None
+    try:
+        return ctypes.string_at(out.p, out.cb)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out.p)
+
+
+def _store(name):
+    return HOME / "store" / (name + ".bin")
+
+
 def kc_get(name):
+    if WIN:
+        try:
+            plain = _dpapi(_store(name).read_bytes(), False)
+            return None if plain is None else plain.decode()
+        except Exception:
+            return None
     r = subprocess.run(
         ["security", "find-generic-password", "-s", SERVICE, "-a", name, "-w"],
         capture_output=True, text=True)
@@ -49,6 +84,15 @@ def kc_get(name):
 
 
 def kc_set(name, secret):
+    if WIN:
+        _store(name).parent.mkdir(parents=True, exist_ok=True)
+        blob = _dpapi(secret.encode(), True)
+        if blob is None:
+            die("Windows did not encrypt the key")
+        _store(name).write_bytes(blob)
+        if kc_get(name) != secret:
+            die("the store did not keep the key")
+        return
     # The command goes through stdin. The key never shows in the process list.
     blob = base64.b64encode(secret.encode()).decode()
     subprocess.run(
@@ -60,6 +104,14 @@ def kc_set(name, secret):
 
 
 def kc_del(name):
+    if WIN:
+        try:
+            f = _store(name)
+            f.write_bytes(os.urandom(max(1, f.stat().st_size)))
+            f.unlink()
+        except OSError:
+            pass
+        return
     subprocess.run(
         ["security", "delete-generic-password", "-s", SERVICE, "-a", name],
         capture_output=True, text=True)
@@ -117,10 +169,23 @@ def check_name(name):
 # ---------- clipboard ----------
 
 def clip_get():
+    if WIN:
+        if CLAW.exists():
+            return subprocess.run([str(CLAW), "clipget"], capture_output=True, **QUIET).stdout.decode("utf-8", errors="replace")
+        return subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                              capture_output=True, **QUIET).stdout.decode(errors="replace").rstrip("\r\n")
     return subprocess.run(["pbpaste"], capture_output=True).stdout.decode(errors="replace")
 
 
 def clip_set(text):
+    if WIN:
+        if CLAW.exists():
+            subprocess.run([str(CLAW), "clipset" if text else "clipclear"], input=text.encode("utf-8"), check=True, **QUIET)
+        else:   # the text goes through stdin, never through the command line
+            subprocess.run(["powershell", "-NoProfile", "-Command",
+                            "$t=[Console]::In.ReadToEnd(); if($t){Set-Clipboard -Value $t}else{Set-Clipboard -Value $null}"],
+                           input=text.encode(), check=True, **QUIET)
+        return
     subprocess.run(["pbcopy"], input=text.encode(), check=True)
 
 
@@ -128,7 +193,7 @@ def spawn(*args):
     subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, start_new_session=True)
+        stderr=subprocess.DEVNULL, **DETACHED)
 
 
 def sha(text):
@@ -146,13 +211,26 @@ def claw_json(*args, timeout=8):
     if not CLAW.exists():
         return None
     try:
-        r = subprocess.run([str(CLAW), *args], capture_output=True, text=True, timeout=timeout)
-        return json.loads(r.stdout)
+        r = subprocess.run([str(CLAW), *args], capture_output=True, timeout=timeout, **QUIET)
+        return json.loads(r.stdout.decode("utf-8", errors="replace"))
     except Exception:
         return None
 
 
 def daemon_alive():
+    if WIN:     # os.kill(pid, 0) stops the process on Windows: ask the system instead
+        try:
+            import ctypes
+            pid = int((SPOOL / "pid").read_text().strip())
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return code.value == 259
+        except Exception:
+            return False
     try:
         os.kill(int((SPOOL / "pid").read_text().strip()), 0)
         return True
@@ -178,7 +256,7 @@ def claw_send(op, wait=0.0, **kw):
     os.replace(tmp, SPOOL / "in" / f"{cid}.json")
     if not alive:
         subprocess.Popen([str(CLAW), "daemon"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+                         stderr=subprocess.DEVNULL, **DETACHED)
     if not wait:
         return True
     mark, end = SPOOL / "out" / cid, time.time() + wait
@@ -191,6 +269,8 @@ def claw_send(op, wait=0.0, **kw):
 
 
 def ancestors():
+    if WIN:
+        return set(claw_json("ancestors", str(os.getpid())) or [os.getpid()])
     pids, pid = set(), os.getpid()
     while pid > 1 and pid not in pids:
         pids.add(pid)
@@ -301,7 +381,7 @@ class LoginUI:
 
     def __init__(self):
         self.asked = 0
-        if CLAW.exists():
+        if CLAW.exists() and not WIN:       # Windows: a command-line tool, the sign-in opens in the browser
             self.sign_in = self._window      # the sign-in runs in a window of Key Condom; no browser opens
 
     def show(self, screen, stop):
@@ -317,7 +397,7 @@ class LoginUI:
         return "sign_in"
 
     def _window(self, embed_url):
-        r = subprocess.run([str(CLAW), "signin", embed_url], capture_output=True, text=True)
+        r = subprocess.run([str(CLAW), "signin", embed_url], capture_output=True, text=True, **QUIET)
         return "done" if r.returncode == 0 else "closed"
 
     def open_url(self, url):
@@ -341,7 +421,7 @@ def cmd_login(a):
 HERE = Path(__file__).resolve().parent
 SKILL_SRC = HERE / "skills" / "key-condom" / "SKILL.md"
 AGENTS = {"claude": Path.home() / ".claude", "codex": Path.home() / ".codex"}
-BIN = Path.home() / ".local" / "bin" / "keycondom"
+BIN = HOME / "bin" / "keycondom.cmd" if WIN else Path.home() / ".local" / "bin" / "keycondom"
 
 
 def skill_path(agent):
@@ -375,16 +455,20 @@ def install_command():
     """Make `keycondom` a command. A copy inside an app bundle moves to ~/.keycondom/bin first, so the app can move or go."""
     import shutil
     src = HERE
-    if ".app/Contents/" in str(HERE):
+    if WIN or ".app/Contents/" in str(HERE):
         dest = HOME / "bin"
         dest.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for name in ("keycondom.py", "publik.py", "claw", "publik-app-token.txt"):
-            if (HERE / name).exists():
+        for name in ("keycondom.py", "publik.py", "claw", "claw.exe", "publik-app-token.txt"):
+            if (HERE / name).exists() and HERE.resolve() != dest.resolve():
                 shutil.copy2(HERE / name, dest / name)
         (dest / "skills" / "key-condom").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(SKILL_SRC, dest / "skills" / "key-condom" / "SKILL.md")
+        if HERE.resolve() != dest.resolve():
+            shutil.copy2(SKILL_SRC, dest / "skills" / "key-condom" / "SKILL.md")
         src = dest
     target = src / "keycondom.py"
+    if WIN:     # a .cmd file is the command; it starts the Python that ran this install
+        BIN.write_text(f'@echo off\r\n"{sys.executable}" "{target}" %*\r\n')
+        return
     os.chmod(target, 0o755)
     BIN.parent.mkdir(parents=True, exist_ok=True)
     if BIN.is_symlink() or BIN.exists():
@@ -403,6 +487,8 @@ def cmd_integrate(a):
         die(f"the skill file is not here: {SKILL_SRC}")
     install_command()
     text = SKILL_SRC.read_text()
+    if WIN:     # the skill names the full path of the command, and the Windows paste key
+        text = text.replace("`~/.local/bin/keycondom`", f"`{BIN}`").replace("Cmd+V", "Ctrl+V")
     done = []
     for agent in agents:
         p = skill_path(agent)
@@ -413,6 +499,34 @@ def cmd_integrate(a):
         print(json.dumps({"ok": True, "files": done, "command": str(BIN)}))
     else:
         print("Added the Key Condom skill:\n  " + "\n  ".join(done) + f"\nThe command is {BIN}.\nStart a new agent session.")
+
+
+def cmd_onboard(a):
+    """The first-run flow in a terminal: sign in, pick the agent, add the skill. Windows uses this; the Mac has the app window too."""
+    import publik
+    ask = lambda q: input(q).strip().lower()
+    print("Key Condom\n\nYour keys do not leave this computer.\n"
+          "- Key Condom sends no key to publik, to us, or to any server.\n"
+          f"- A key stays in {'a file that Windows encrypts for your account' if WIN else 'the macOS Keychain'} and deletes itself after 15 minutes.\n"
+          "- publik gets only your sign-in and a count that you used the app.\n")
+    print(f"This computer: {'Windows' if WIN else 'Mac'}.\n")
+    if publik._app_token() and not (time.time() - gate_state().get("claimed_at", 0) < GATE_RECHECK_S):
+        print("Step 1. Sign in with publik.")
+        cmd_login(a)
+    print("\nStep 2. Which agent do you use?\n  1. Claude Code\n  2. Codex\n  3. Both")
+    pick = ""
+    while pick not in ("1", "2", "3"):
+        pick = ask("Type 1, 2 or 3 and press Enter: ")
+    a.claude, a.codex, a.json = pick in ("1", "3"), pick in ("2", "3"), False
+    print("\nStep 3. Add Key Condom to your agent.")
+    cmd_integrate(a)
+    for agent, on in (("Claude Code", a.claude), ("Codex", a.codex)):
+        if on:
+            print(f"\n{agent}:\n  1. Start a new {agent} session. An open session does not see the new skill.\n"
+                  "  2. Give the agent a task that needs a key. Example:\n"
+                  "     Copy my API key from this page into the .env file with Key Condom.")
+            if not WIN:
+                print(f"  3. macOS asks for the Accessibility permission the first time. Allow it for the app that runs {agent}.")
 
 
 # ---------- commands ----------
@@ -429,7 +543,7 @@ def cmd_grab(a):
         if not hit or hit.get("ok") is False:
             die(f'no field matches "{a.field}". Run: keycondom fields')
         where = {k: hit[k] for k in ("x", "y", "w", "h")}
-        r = subprocess.run([str(CLAW), "value", a.field], capture_output=True, timeout=10)
+        r = subprocess.run([str(CLAW), "value", a.field], capture_output=True, timeout=10, **QUIET)
         secret = r.stdout.decode(errors="replace").strip()
         source = "the field"
     else:
@@ -473,12 +587,12 @@ def cmd_paste(a):
             die(f'no field matches "{a.field}". Run: keycondom fields')
         info = claw_json("rect")
     focus = (info or {}).get("focus")
-    # Key Condom presses Cmd+V itself only if it is sure that a text field of another app has the focus.
+    # Key Condom presses the paste key itself only if it is sure that a text field of another app has the focus.
     auto = trusted and focus and focus.get("editable") and not own_app(info) and not a.manual
     opened = claw_send("put", wait=4.0, name=a.name, len=len(secret), **spot(info)) if info else False
     clip_set(secret)
     if auto:
-        subprocess.run([str(CLAW), "pastekey"], timeout=5)
+        subprocess.run([str(CLAW), "pastekey"], timeout=5, **QUIET)
         time.sleep(0.35)
         if sha(clip_get()) == sha(secret):
             clip_set("")
@@ -493,7 +607,7 @@ def cmd_paste(a):
             why = " (No Accessibility permission: run keycondom setup.)"
         elif info and not a.manual:
             why = " (No text field has the focus.)"
-        msg = (f'"{a.name}" is on the clipboard. Press Cmd+V in the target field now. '
+        msg = (f'"{a.name}" is on the clipboard. Press {PASTE_KEY} in the target field now. '
                f"The clipboard clears in {a.clear} s.{why}")
     if a.burn:
         drop(a.name)
@@ -518,6 +632,17 @@ def cmd_fields(a):
 
 
 def cmd_setup(a):
+    if WIN:
+        src, csc = HERE / "windows" / "claw.cs", Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        if not CLAW.exists():
+            if not (src.exists() and csc.exists()):
+                die("claw.exe is not here. Download key-condom-windows.zip from the GitHub release.")
+            print("Building the animation...")
+            r = subprocess.run([str(HERE / "windows" / "build.cmd")], capture_output=True, text=True, cwd=str(HERE))
+            if not CLAW.exists():
+                die("the build failed:\n" + (r.stdout + r.stderr)[-2000:])
+        print("Ready. Windows needs no permission for Key Condom.")
+        return
     src = CLAW.with_suffix(".swift")
     if not CLAW.exists() or CLAW.stat().st_mtime < src.stat().st_mtime:
         print("Building the animation...")
@@ -653,8 +778,8 @@ def internal(argv):
 
 
 def main():
-    if sys.platform != "darwin":
-        die("Key Condom runs on macOS only")
+    if sys.platform not in ("darwin", "win32"):
+        die("Key Condom runs on macOS and Windows only")
     if len(sys.argv) > 1 and sys.argv[1] in ("_reap", "_clipclear"):
         return internal(sys.argv[1:])
 
@@ -699,6 +824,7 @@ def main():
     s_int.add_argument("--codex", action="store_true")
     s_int.add_argument("--json", action="store_true")
     s_int.set_defaults(fn=cmd_integrate)
+    sub.add_parser("onboard", help="First-run steps in the terminal: sign in, pick the agent, add the skill").set_defaults(fn=cmd_onboard)
     sub.add_parser("login", help="Sign in with publik (a window opens for the person)").set_defaults(fn=cmd_login)
     sub.add_parser("setup", help="build the animation and ask for the Accessibility permission").set_defaults(fn=cmd_setup)
     s = sub.add_parser("demo", help="show the animation: it wraps a fake key at the pointer and puts it in at the pointer")
@@ -711,7 +837,7 @@ def main():
     sub.add_parser("wipe", help="delete all keys").set_defaults(fn=cmd_wipe)
 
     a = p.parse_args()
-    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate"):
+    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate", "onboard"):
         gate()
     purge_expired()
     a.fn(a)

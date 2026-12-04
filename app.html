@@ -85,7 +85,7 @@ function draw() {
   }
   if (S.page === "os") return $(`<h2>Which computer does your agent run on?</h2>
       <div class="pick"><button class="${S.os === "mac" ? "sel" : ""}" onclick="S.os='mac';draw()">Mac</button><button class="${S.os === "windows" ? "sel" : ""}" onclick="S.os='windows';draw()">Windows</button></div>
-      ${S.os === "windows" ? `<p class="err">Key Condom works on a Mac only at this time. It uses the macOS Keychain. There is no Windows version yet.</p>` : ""}
+      ${S.os === "windows" ? `<p class="err">This app is the Mac version. On the Windows computer, download key-condom-windows.zip from the Key Condom page, open the folder, and run install.cmd. It asks the same questions.</p>` : ""}
       <div class="row"><span></span><button class="main" ${S.os === "mac" ? "" : "disabled"} onclick="go('agent')">Continue</button></div>`);
   if (S.page === "agent") return $(`<h2>Which agent do you use?</h2>
       <div class="pick">${["claude", "codex", "both"].map(a => `<button class="${S.agent === a ? "sel" : ""}" onclick="S.agent='${a}';S.added=false;draw()">${a === "both" ? "Both" : NAME[a]}</button>`).join("")}</div>
