@@ -574,6 +574,17 @@ def cmd_grab(a):
     print(msg)
 
 
+def arrived(sel, secret):
+    """True: the field holds the key. False: it does not. None: the field cannot be read (a password field)."""
+    try:
+        r = subprocess.run([str(CLAW), "value", sel], capture_output=True, timeout=10, **QUIET)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return secret in r.stdout.decode("utf-8", errors="replace")
+
+
 def cmd_paste(a):
     secret = need(a.name)
     info = claw_json("rect") if claw_on() or a.field else None
@@ -592,12 +603,26 @@ def cmd_paste(a):
     opened = claw_send("put", wait=4.0, name=a.name, len=len(secret), **spot(info)) if info else False
     clip_set(secret)
     if auto:
+        sel = a.field or "focused"
         subprocess.run([str(CLAW), "pastekey"], timeout=5, **QUIET)
         time.sleep(0.35)
+        ok = arrived(sel, secret)
+        if ok is False:     # the paste key went to a different place: give the field the focus again, one more time
+            if a.field:
+                claw_json("focus", a.field)
+                time.sleep(0.2)
+            clip_set(secret)
+            subprocess.run([str(CLAW), "pastekey"], timeout=5, **QUIET)
+            time.sleep(0.5)
+            ok = arrived(sel, secret)
         if sha(clip_get()) == sha(secret):
             clip_set("")
         label = focus.get("label") or focus.get("role")
+        if ok is False:
+            die(f'the key "{a.name}" did not arrive in the field "{label}". The clipboard is clear. '
+                "The stored key is still here. Click the field and run the command again.", 4)
         msg = f'Pasted "{a.name}" into the field "{label}" of {info["front"]["name"]}. The clipboard is clear.'
+        msg += " Checked: the field holds the key." if ok else " The field does not let Key Condom read it back, thus this is not checked."
     else:
         spawn("_clipclear", sha(secret), str(a.clear))
         why = ""

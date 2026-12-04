@@ -43,7 +43,7 @@ jobs:
           sleep 1
           cat result.json
           python3 -c 'import json; r=json.load(open("result.json")); assert r["match"] and r["len"]==52, r; print("OUTCOME PASS: the target field holds the token,", r["len"], "characters")'
-          grep -q "The clipboard is clear" paste.txt
+          grep -q "Checked: the field holds the key" paste.txt
           test -z "$(pbpaste)" && echo "clipboard is empty"
           ./keycondom.py list
           pkill -f "Google Chrome" || true; pkill -f test/serve.py || true

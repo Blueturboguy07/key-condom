@@ -29,7 +29,8 @@ If a command exits with code 3 and says "Sign in with publik first":
 2. Run `keycondom grab NAME --prefix sk-` (use the correct prefix, or omit `--prefix`).
 3. Click the target field. The target app must be the front app.
 4. Run `keycondom paste NAME`. Key Condom presses Cmd+V itself.
-5. Read the reply. If it tells you to press Cmd+V, press Cmd+V in 30 seconds or less.
+5. Read the reply. "Checked: the field holds the key" is the proof. Exit code 4 means the key did not arrive: click the field and run step 4 again.
+6. Other replies: If it tells you to press Cmd+V, press Cmd+V in 30 seconds or less.
 
 To find a field by its label: run `keycondom fields`, then `keycondom paste NAME --field "LABEL"`.
 To read a key directly from a field: `keycondom grab NAME --field "LABEL"`.
