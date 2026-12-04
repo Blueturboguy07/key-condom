@@ -13,7 +13,7 @@ jobs:
           python-version: "3.12"
       - name: Tests run with no app token (no sign-in on a runner)
         shell: bash
-        run: mv publik-app-token.txt "$RUNNER_TEMP/"
+        run: mkdir -p "$RUNNER_TEMP/tok" && mv publik-app-token.txt "$RUNNER_TEMP/tok/"
       - name: Build claw.exe and the test window (.NET Framework csc)
         shell: cmd
         run: windows\build.cmd test
@@ -31,7 +31,7 @@ jobs:
       - name: Package dist/key-condom-windows.zip
         shell: pwsh
         run: |
-          Move-Item "$env:RUNNER_TEMP/publik-app-token.txt" . -Force
+          Move-Item "$env:RUNNER_TEMP/tok/publik-app-token.txt" . -Force
           $items = @("claw.exe", "keycondom.py", "publik.py", "publik-app-token.txt", "skills")
           if (Test-Path install.cmd) { $items += "install.cmd" }
           New-Item -ItemType Directory -Force dist | Out-Null
