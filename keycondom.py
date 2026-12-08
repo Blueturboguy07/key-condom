@@ -161,7 +161,7 @@ def need(name):
     secret = kc_get(name)
     if secret is None:
         drop(name)
-        die(f'the key "{name}" is not in the Keychain')
+        die(f'the key "{name}" is not in the {"key store" if WIN else "Keychain"}')
     return secret
 
 
@@ -380,12 +380,28 @@ def gate():
     count_use(publik)
 
 
+def web_view():
+    """Windows: True when claw.exe finds a WebView2 Runtime on this computer. The app window and the sign-in window need it."""
+    try:
+        return subprocess.run([str(CLAW), "webview"], capture_output=True, timeout=10, **QUIET).returncode == 0
+    except Exception:
+        return False
+
+
+NO_WEB_VIEW = False     # set when `claw app` said exit 69: this run has no web view, so the sign-in goes to the browser
+
+
+def signin_window():
+    """True when a sign-in window can open here: the Mac with the helper; Windows with the helper and a web view."""
+    return bool(CLAW.exists()) and not NO_WEB_VIEW and (not WIN or web_view())
+
+
 class LoginUI:
     """The gate of publik.py for `keycondom login`: the command is the click on Sign in with publik."""
 
     def __init__(self):
         self.asked = 0
-        if CLAW.exists() and not WIN:       # Windows: a command-line tool, the sign-in opens in the browser
+        if signin_window():
             self.sign_in = self._window      # the sign-in runs in a window of Key Condom; no browser opens
 
     def show(self, screen, stop):
@@ -394,6 +410,8 @@ class LoginUI:
         self.asked += 1
         if self.asked > 1 and hasattr(self, "sign_in"):
             die("The sign-in window closed before the sign-in was complete. Run: keycondom login")
+        if self.asked > 2:      # the browser wait of 10 minutes is over: end here, never hang
+            die("No sign-in after 10 minutes. Run: keycondom login")
         print(f'{screen["title"]}\n{screen["body"]}' + (f'\n{screen["note"]}' if screen["note"] else ""), flush=True)
         if self.asked > 1:          # browser: the link is open, wait for the person
             stop.wait()
@@ -402,9 +420,15 @@ class LoginUI:
 
     def _window(self, embed_url):
         r = subprocess.run([str(CLAW), "signin", embed_url], capture_output=True, text=True, **QUIET)
+        if r.returncode == 69:      # no web view after all: the browser flow of publik.py takes over
+            del self.sign_in
+            self.asked = 0
         return "done" if r.returncode == 0 else "closed"
 
     def open_url(self, url):
+        if os.environ.get("KEYCONDOM_NO_BROWSER") == "1":      # tests only: print the link, start no browser
+            print(f"Open this link to sign in: {url}", flush=True)
+            return
         import webbrowser
         print(f"Open this link if your browser does not open: {url}", flush=True)
         webbrowser.open(url)
@@ -451,7 +475,7 @@ def cmd_status(a):
         "token": token, "signed_in": signed,
         "claude": skill_path("claude").exists(), "codex": skill_path("codex").exists(),
         "claude_found": AGENTS["claude"].exists(), "codex_found": AGENTS["codex"].exists(),
-        "command": BIN.exists(),
+        "command": BIN.exists(), "signin_window": signin_window(),
     }))
 
 
@@ -459,14 +483,14 @@ def install_command():
     """Make `keycondom` a command. A copy inside an app bundle moves to ~/.keycondom/bin first, so the app can move or go."""
     import shutil
     src = HERE
-    if FROZEN:      # the installed program is the command: the .cmd file starts it in place
+    if FROZEN:      # the installed program is the command: the .cmd file starts it in place (the installer puts the folder on the PATH)
         BIN.parent.mkdir(parents=True, exist_ok=True)
         BIN.write_text(f'@echo off\r\n"{sys.executable}" %*\r\n')
         return
     if WIN or ".app/Contents/" in str(HERE):
         dest = HOME / "bin"
         dest.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for name in ("keycondom.py", "publik.py", "claw", "claw.exe", "publik-app-token.txt"):
+        for name in ("keycondom.py", "publik.py", "claw", "claw.exe", "publik-app-token.txt") + (("app.html",) if WIN else ()):
             if (HERE / name).exists() and HERE.resolve() != dest.resolve():
                 shutil.copy2(HERE / name, dest / name)
         (dest / "skills" / "key-condom").mkdir(parents=True, exist_ok=True)
@@ -476,6 +500,10 @@ def install_command():
     target = src / "keycondom.py"
     if WIN:     # a .cmd file is the command; it starts the Python that ran this install
         BIN.write_text(f'@echo off\r\n"{sys.executable}" "{target}" %*\r\n')
+        try:
+            set_user_path(str(BIN.parent), True)
+        except Exception:
+            pass        # the full path of the command still works
         return
     os.chmod(target, 0o755)
     BIN.parent.mkdir(parents=True, exist_ok=True)
@@ -486,6 +514,29 @@ def install_command():
     BIN.symlink_to(target)
 
 
+def skill_text():
+    """The skill file for this system. The file in the repo is the Mac text; Windows changes it as it is written."""
+    text = SKILL_SRC.read_text()
+    if not WIN:
+        return text
+    for old, new in (
+        ("- If the shell does not find `keycondom`, use `~/.local/bin/keycondom`.",
+         f"- The plain command `keycondom` works in a terminal opened after the install. If the shell does not find `keycondom`, use `{BIN}`."),
+        ("`pbpaste`, `security find-generic-password`, ", "`Get-Clipboard`, "),
+        ("1. Tell the person that a sign-in window will open.",
+         "1. Tell the person that a sign-in window will open. If this computer has no web view for it, the browser opens instead."),
+        ("Use single quotes around the `sh -c` script. The output is masked.",
+         "In PowerShell:\n\n```powershell\n"
+         "keycondom run -e KEY=NAME -- powershell -NoProfile -Command 'curl.exe -s -H (''Authorization: Bearer '' + $env:KEY) https://api.example.com/v1/models'\n"
+         "```\n\nUse single quotes around the `sh -c` or `powershell -Command` script. "
+         "Use the `sh` form only where `sh` exists, for example in Git Bash. The output is masked."),
+        ("`~/.local/bin/keycondom`", f"`{BIN}`"),
+        ("Cmd+V", "Ctrl+V"),
+    ):
+        text = text.replace(old, new)
+    return text
+
+
 def cmd_integrate(a):
     """Add Key Condom to Claude Code and/or Codex: the command, and the skill file that tells the agent to use it."""
     agents = [x for x in ("claude", "codex") if getattr(a, x)]
@@ -494,9 +545,7 @@ def cmd_integrate(a):
     if not SKILL_SRC.exists():
         die(f"the skill file is not here: {SKILL_SRC}")
     install_command()
-    text = SKILL_SRC.read_text()
-    if WIN:     # the skill names the full path of the command, and the Windows paste key
-        text = text.replace("`~/.local/bin/keycondom`", f"`{BIN}`").replace("Cmd+V", "Ctrl+V")
+    text = skill_text()
     done = []
     for agent in agents:
         p = skill_path(agent)
@@ -510,18 +559,93 @@ def cmd_integrate(a):
 
 
 def cmd_refresh(a):
-    """After an app update: bring the installed command and the skill files up to date. Does nothing if not installed."""
+    """After an update: bring the installed command and the skill files up to date. Does nothing if not installed (the installed Windows program always is)."""
     done = []
-    if (HOME / "bin" / "keycondom.py").exists() and HERE.resolve() != (HOME / "bin").resolve() and SKILL_SRC.exists():
+    if FROZEN or ((HOME / "bin" / "keycondom.py").exists() and HERE.resolve() != (HOME / "bin").resolve() and SKILL_SRC.exists()):
         install_command()
-        text = SKILL_SRC.read_text()
-        if WIN:
-            text = text.replace("`~/.local/bin/keycondom`", f"`{BIN}`").replace("Cmd+V", "Ctrl+V")
-        for agent in AGENTS:
-            if skill_path(agent).exists():
-                skill_path(agent).write_text(text)
-                done.append(agent)
+        if SKILL_SRC.exists():
+            text = skill_text()
+            for agent in AGENTS:
+                if skill_path(agent).exists():
+                    skill_path(agent).write_text(text)
+                    done.append(agent)
     print(json.dumps({"ok": True, "refreshed": done}))
+
+
+# ---------- the command on the PATH ----------
+
+def _path_key(entry):
+    """One PATH entry as a comparable text: no quotes, %VAR% expanded, one slash kind, no end slash, no case."""
+    e = re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), entry.strip().strip('"'))
+    return e.replace("/", "\\").rstrip("\\").casefold()
+
+
+def edit_path(path, folder, add=True, sep=";"):
+    """The PATH text with `folder` in it exactly once (add) or not at all (remove). Every other entry stays as it was written."""
+    want, kept, seen = _path_key(folder), [], False
+    for part in path.split(sep) if path else []:
+        if part.strip() and _path_key(part) == want:
+            if add and not seen:
+                kept.append(part)       # the first one stays as it was written
+                seen = True
+            continue
+        kept.append(part)
+    if add and not seen:
+        while kept and not kept[-1].strip():
+            kept.pop()
+        kept.append(folder)
+    return sep.join(kept)
+
+
+def _reg_read():
+    """(value, type) of the user PATH in the registry. Windows only."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+        try:
+            return winreg.QueryValueEx(k, "Path")
+        except FileNotFoundError:
+            return "", winreg.REG_EXPAND_SZ
+
+
+def _reg_write(value, kind):
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, "Path", 0, kind, value)
+
+
+def _env_changed():
+    """Tell the running programs that the environment changed, so a terminal opened now sees the new PATH."""
+    import ctypes
+    from ctypes import wintypes
+    send = ctypes.windll.user32.SendMessageTimeoutW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_wchar_p,
+                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    send.restype = ctypes.c_ssize_t
+    send(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(ctypes.c_size_t()))      # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG
+
+
+def path_has(path, folder, sep=";"):
+    return _path_key(folder) in [_path_key(x) for x in path.split(sep) if x.strip()]
+
+
+def set_user_path(folder, add):
+    """Windows: put `folder` on the PATH of this user (HKCU\\Environment, value Path), or take it off. The value type stays."""
+    value, kind = _reg_read()
+    new = edit_path(value, folder, add)
+    if new != value:
+        _reg_write(new, kind)
+        _env_changed()
+
+
+def cmd_path(a):
+    """Is the folder of the command on the PATH? On Windows --add and --remove change the PATH of the user; the Mac changes nothing."""
+    folder = str(BIN.parent)
+    if WIN and a.add:
+        set_user_path(folder, True)
+    elif WIN and a.remove:
+        set_user_path(folder, False)
+    on = path_has(_reg_read()[0], folder) if WIN else path_has(os.environ.get("PATH", ""), folder, os.pathsep)
+    print(json.dumps({"on_path": on, "dir": folder}))
 
 
 def cmd_onboard(a):
@@ -552,6 +676,79 @@ def cmd_onboard(a):
                 print(f"  3. macOS asks for the Accessibility permission the first time. Allow it for the app that runs {agent}.")
     if FROZEN:
         input("\nDone. Press Enter to close this window.")
+
+
+def _console(show):
+    """A double-clicked keycondom.exe has a console of its own: hide it while the app window is open. A shell that owns the console keeps it."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k, u = ctypes.windll.kernel32, ctypes.windll.user32
+        if k.GetConsoleProcessList((ctypes.c_ulong * 2)(), 2) > 1:
+            return
+        k.GetConsoleWindow.restype = wintypes.HWND
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        hwnd = k.GetConsoleWindow()
+        if hwnd:
+            u.ShowWindow(hwnd, 5 if show else 0)
+    except Exception:
+        pass
+
+
+def cmd_open(a):
+    """Open the first-run app window. Windows: claw.exe app; with no web view (exit 69) the console steps of `onboard` run instead."""
+    if not WIN:
+        apps = [p for p in HERE.parents if p.suffix == ".app"][:1] + [Path("/Applications/Key Condom.app"), Path.home() / "Applications" / "Key Condom.app"]
+        for app in apps:
+            if app.exists():
+                subprocess.run(["open", str(app)])
+                return
+        print("Open Key Condom from the Applications folder.")
+        return
+    if CLAW.exists():
+        _console(False)
+        rc = subprocess.run([str(CLAW), "app"], **QUIET).returncode
+        _console(True)
+        if rc != 69:
+            sys.exit(rc)
+        global NO_WEB_VIEW
+        NO_WEB_VIEW = True
+        print("The Key Condom window needs Microsoft Edge WebView2, which is not on this computer. The steps continue here.\n")
+    try:
+        cmd_onboard(a)
+    except SystemExit as e:
+        if FROZEN and e.code:
+            input("\nPress Enter to close this window.")
+        raise
+
+
+UPDATE_URL = "https://api.github.com/repos/Blueturboguy07/key-condom/releases/latest"
+PAGE_URL = "https://publikhq.com/key-condom"
+
+
+def _version(text):
+    """"v0.1.10" -> (0, 1, 10). None when the text is not a dotted number."""
+    m = re.fullmatch(r"[vV]?(\d+(?:\.\d+)*)", str(text).strip())
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def cmd_update(a):
+    """Is a newer Key Condom out? One GET to the GitHub release list. Any problem: latest is null. The person installs the update."""
+    import publik
+    import urllib.request
+    current, latest = publik.APP_VERSION, None
+    try:
+        with urllib.request.urlopen(os.environ.get("KEYCONDOM_UPDATE_URL") or UPDATE_URL, timeout=5) as r:
+            v = _version(json.loads(r.read(1 << 20)).get("tag_name"))
+        latest = ".".join(str(x) for x in v) if v else None
+    except Exception:
+        latest = None
+    newer = False
+    if latest:
+        n = max(len(_version(latest)), len(_version(current) or ()))
+        pad = lambda t: tuple(t) + (0,) * (n - len(t))
+        newer = pad(_version(latest)) > pad(_version(current) or ())
+    print(json.dumps({"current": current, "latest": latest, "newer": newer, "url": PAGE_URL}))
 
 
 # ---------- commands ----------
@@ -839,6 +1036,260 @@ def cmd_wipe(a):
     print(f"Deleted {len(names)} key(s).")
 
 
+def _norm_path(p):
+    import ntpath
+    s = str(p or "").strip().strip('"')
+    if not s:
+        return ""
+    if WIN:
+        s = s.replace("/", "\\")
+        try:
+            if os.path.exists(s):
+                s = str(Path(s).resolve())
+        except Exception:
+            pass
+        if s.startswith("\\\\?\\"):
+            s = s[4:]
+        return ntpath.normpath(s).casefold()
+    try:
+        return str(Path(s).resolve())
+    except Exception:
+        return os.path.abspath(s)
+
+
+def _win_argv(cmd):
+    """Split a Windows command line into arguments, keeping path backslashes intact."""
+    args, cur, quote, bs, in_tok = [], [], False, 0, False
+    for ch in cmd or "":
+        if ch == "\\":
+            bs += 1
+            in_tok = True
+        elif ch == '"':
+            cur.append("\\" * (bs // 2))
+            if bs % 2 == 0:
+                quote = not quote
+            else:
+                cur.append('"')
+            bs = 0
+            in_tok = True
+        elif ch in (" ", "\t") and not quote:
+            if bs:
+                cur.append("\\" * bs)
+                bs = 0
+            if in_tok:
+                args.append("".join(cur))
+                cur, in_tok = [], False
+        else:
+            if bs:
+                cur.append("\\" * bs)
+                bs = 0
+            cur.append(ch)
+            in_tok = True
+    if bs:
+        cur.append("\\" * bs)
+    if in_tok:
+        args.append("".join(cur))
+    return args
+
+
+def _workers(timeout=8.0):
+    """Running (_reap, _clipclear) workers of this program for this user: [(pid, kind, digest), ...], plus Windows claw daemon pids."""
+    me = os.getpid()
+    me_exes = {_norm_path(sys.executable)}
+    if not FROZEN:
+        me_exes.add(_norm_path(getattr(sys, "_base_executable", sys.executable)))
+    me_script = None if FROZEN else _norm_path(__file__)
+    workers, claw_pids = [], set()
+    if WIN:
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                 "ConvertTo-Json -InputObject @(Get-CimInstance Win32_Process|"
+                 "Select-Object ProcessId,ExecutablePath,CommandLine) -Compress"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **QUIET)
+            raw = r.stdout.decode("utf-8", errors="replace").strip()
+            items = json.loads(raw) if raw else []
+            if isinstance(items, dict):
+                items = [items]
+        except Exception:
+            items = []
+        claw_exe = _norm_path(CLAW) if CLAW.exists() else ""
+        for it in items:
+            try:
+                pid = int(it.get("ProcessId") or 0)
+            except Exception:
+                continue
+            if not pid or pid == me:
+                continue
+            argv = _win_argv(it.get("CommandLine") or "")
+            exe = _norm_path(it.get("ExecutablePath") or (argv[0] if argv else ""))
+            arg0 = _norm_path(argv[0]) if argv else ""
+            if claw_exe and (exe == claw_exe or arg0 == claw_exe) and len(argv) >= 2 and argv[1] == "daemon":
+                claw_pids.add(pid)
+                continue
+            if exe not in me_exes and arg0 not in me_exes:
+                continue
+            if FROZEN:
+                if len(argv) < 2 or argv[1] not in ("_reap", "_clipclear"):
+                    continue
+                rest = argv[1:]
+            else:
+                if len(argv) < 3 or _norm_path(argv[1]) != me_script or argv[2] not in ("_reap", "_clipclear"):
+                    continue
+                rest = argv[2:]
+            digest = rest[1].lower() if rest[0] == "_clipclear" and len(rest) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", rest[1]) else None
+            workers.append((pid, rest[0], digest))
+        return workers, claw_pids
+
+    r = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        m = re.match(r"^\s*(\d+)\s+(.+)$", line)
+        if not m:
+            continue
+        pid, cmd = int(m.group(1)), m.group(2).strip()
+        if pid == me:
+            continue
+        for hit in re.finditer(r"\s+(_reap|_clipclear)(?=\s|$)", cmd):
+            prefix = cmd[:hit.start()].strip()
+            rest = cmd[hit.start():].split()
+            ok = False
+            if FROZEN:
+                ok = _norm_path(prefix) in me_exes
+            elif _norm_path(prefix) == me_script:
+                ok = True
+            else:
+                for sp in re.finditer(r"\s+", prefix):
+                    py_p, sc_p = prefix[:sp.start()].strip(), prefix[sp.end():].strip()
+                    py_clean = py_p.strip('"')
+                    if _norm_path(sc_p) == me_script and (
+                        _norm_path(py_p) in me_exes
+                        or py_clean in ("python", "python3")
+                        or (os.path.isfile(py_clean) and Path(py_clean).name.lower().startswith("python"))
+                    ):
+                        ok = True
+                        break
+            if ok:
+                digest = rest[1].lower() if rest[0] == "_clipclear" and len(rest) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", rest[1]) else None
+                workers.append((pid, rest[0], digest))
+                break
+    return workers, claw_pids
+
+
+def _k32():
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.TerminateProcess.restype = wintypes.BOOL
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k.GetExitCodeProcess.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+    return k, wintypes
+
+
+def _pid_alive(pid):
+    if WIN:
+        import ctypes
+        if not hasattr(ctypes, "windll"):
+            return False
+        k, wintypes = _k32()
+        h = k.OpenProcess(0x00100000, False, pid)
+        if h:
+            res = k.WaitForSingleObject(h, 0)
+            k.CloseHandle(h)
+            return res == 0x102
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        code = wintypes.DWORD()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok and code.value == 259)
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    s = r.stdout.strip()
+    return bool(s) and not s.startswith("Z")
+
+
+def _end_pid(pid):
+    if pid == os.getpid():
+        return False
+    if WIN:
+        import ctypes
+        if hasattr(ctypes, "windll"):
+            k, _ = _k32()
+            h = k.OpenProcess(0x0001, False, pid)
+            if not h:
+                return False
+            ok = k.TerminateProcess(h, 1)
+            k.CloseHandle(h)
+            return bool(ok) or _pid_alive(pid)
+        return subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                              stdin=subprocess.DEVNULL, capture_output=True, **QUIET).returncode == 0
+    import signal
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def cmd_stop():
+    """Delete keys with an expiry pending, clear a matching clipboard, and end worker processes."""
+    import signal
+    deadline = time.monotonic() + 10.0
+    for name, e in list(load_index().items()):
+        if not isinstance(e, dict) or e.get("ttl") is not None:
+            drop(name)
+    workers, claw_pids = _workers(max(1.0, deadline - time.monotonic()))
+    digests = {d for _, kind, d in workers if kind == "_clipclear" and d}
+    if digests:
+        try:
+            if sha(clip_get()) in digests:
+                clip_set("")
+        except Exception:
+            pass
+    wait_pids = {pid for pid, _, _ in workers if _end_pid(pid)}
+    quit_file = None
+    if WIN and (claw_pids or daemon_alive()):
+        try:
+            (SPOOL / "in").mkdir(mode=0o700, parents=True, exist_ok=True)
+            for f in list((SPOOL / "in").glob("*.json")):
+                f.unlink(missing_ok=True)
+            cid = str(time.time_ns())
+            tmp = SPOOL / "in" / f".{cid}.tmp"
+            tmp.write_text(json.dumps({"id": cid, "op": "quit"}))
+            quit_file = SPOOL / "in" / f"{cid}.json"
+            os.replace(tmp, quit_file)
+        except OSError:
+            pass
+    kill_at, killed = time.monotonic() + 0.5, False
+    while time.monotonic() < deadline:
+        wait_pids = {pid for pid in wait_pids if _pid_alive(pid)}
+        claw_pids = {pid for pid in claw_pids if _pid_alive(pid)}
+        if not wait_pids and not claw_pids and not (WIN and quit_file and daemon_alive()):
+            break
+        if not WIN and wait_pids and not killed and time.monotonic() >= kill_at:
+            for pid in list(wait_pids):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            killed = True
+        time.sleep(0.03)
+    if quit_file:
+        quit_file.unlink(missing_ok=True)
+
+
 def internal(argv):
     if argv[0] == "_reap":
         name, created, ttl = argv[1], float(argv[2]), float(argv[3])
@@ -851,12 +1302,14 @@ def internal(argv):
         time.sleep(seconds)
         if sha(clip_get()) == digest:
             clip_set("")
+    elif argv[0] == "_stop":
+        cmd_stop()
 
 
 def main():
     if sys.platform not in ("darwin", "win32"):
         die("Key Condom runs on macOS and Windows only")
-    if len(sys.argv) > 1 and sys.argv[1] in ("_reap", "_clipclear"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("_reap", "_clipclear", "_stop"):
         return internal(sys.argv[1:])
 
     p = argparse.ArgumentParser(
@@ -876,7 +1329,7 @@ def main():
     s = sub.add_parser("paste", help="paste the key into the focused text field of the front app")
     s.add_argument("name")
     s.add_argument("--field", help='first give the focus to this field: a number or label from "keycondom fields"')
-    s.add_argument("--manual", action="store_true", help="do not press Cmd+V; only put the key on the clipboard")
+    s.add_argument("--manual", action="store_true", help=f"do not press {PASTE_KEY}; only put the key on the clipboard")
     s.add_argument("--clear", type=int, default=CLIP_CLEAR_S, help="seconds before the clipboard clears (default 30)")
     s.add_argument("--burn", action="store_true", help="delete the stored key after this use")
     s.set_defaults(fn=cmd_paste)
@@ -902,6 +1355,15 @@ def main():
     s_int.set_defaults(fn=cmd_integrate)
     sub.add_parser("refresh", help="Update the installed command and skill files from this copy").set_defaults(fn=cmd_refresh)
     sub.add_parser("onboard", help="First-run steps in the terminal: sign in, pick the agent, add the skill").set_defaults(fn=cmd_onboard)
+    sub.add_parser("open", help="Open the first-run app window (with no web view: the first-run steps in the terminal)").set_defaults(fn=cmd_open)
+    s = sub.add_parser("path", help="Is the command on the PATH? On Windows --add and --remove change the PATH of the user")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--add", action="store_true", help="put the folder of the command on the PATH (Windows)")
+    g.add_argument("--remove", action="store_true", help="take the folder of the command off the PATH (Windows)")
+    s.set_defaults(fn=cmd_path)
+    s = sub.add_parser("update", help="Is a newer Key Condom out? Prints JSON")
+    s.add_argument("--check", action="store_true", help="ask GitHub for the latest release (the only thing this command does)")
+    s.set_defaults(fn=cmd_update)
     sub.add_parser("login", help="Sign in with publik (a window opens for the person)").set_defaults(fn=cmd_login)
     sub.add_parser("setup", help="build the animation and ask for the Accessibility permission").set_defaults(fn=cmd_setup)
     s = sub.add_parser("demo", help="show the animation: it wraps a fake key at the pointer and puts it in at the pointer")
@@ -916,7 +1378,7 @@ def main():
     sub.add_parser("wipe", help="delete all keys").set_defaults(fn=cmd_wipe)
 
     a = p.parse_args()
-    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate", "onboard", "refresh", "demo"):
+    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate", "onboard", "refresh", "demo", "open", "path", "update"):
         gate()
     purge_expired()
     a.fn(a)
