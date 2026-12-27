@@ -1425,6 +1425,12 @@ func runSignIn(_ text: String) {
 
 // ---------------------------------------------------------------- the app window
 
+/// The page of the first-run window. The animation is another program, and it takes the front from this window.
+/// Without this line the first click after it only brings the window back, and the button under it does nothing.
+final class PageView: WKWebView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// The first-run window: sign in, then add Key Condom to Claude Code or Codex. The page is app.html.
 /// The window holds no key and reads no key. It only runs keycondom.py status / login / integrate / demo.
 final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate, NSApplicationDelegate {
@@ -1525,7 +1531,7 @@ func runApp() {
     config.websiteDataStore = .nonPersistent()
     config.userContentController.add(bridge, name: "kc")
     let frame = NSRect(x: 0, y: 0, width: 600, height: 790)
-    let web = WKWebView(frame: frame, configuration: config)
+    let web = PageView(frame: frame, configuration: config)
     web.navigationDelegate = bridge
     bridge.web = web
     let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
