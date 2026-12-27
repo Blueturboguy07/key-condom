@@ -11,3 +11,4 @@ app.bin
 app.arm64
 app.x86_64
 build/
+windows/version.cs

@@ -22,6 +22,7 @@ Source: "..\build\pyi\keycondom\*"; DestDir: "{app}"; Flags: recursesubdirs igno
 
 [Icons]
 Name: "{autoprograms}\Key Condom"; Filename: "{app}\keycondom.exe"; Parameters: "onboard"
+Name: "{autoprograms}\Key Condom - Report a Bug"; Filename: "{app}\claw.exe"; Parameters: "report"; IconFilename: "{app}\keycondom.exe"
 
 [Run]
 Filename: "{app}\keycondom.exe"; Parameters: "onboard"; Description: "Set up Key Condom (sign in and add it to your agent)"; Flags: postinstall nowait skipifsilent

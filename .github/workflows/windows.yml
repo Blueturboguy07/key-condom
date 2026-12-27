@@ -29,6 +29,9 @@ jobs:
       - name: End to end through keycondom.py
         if: ${{ !cancelled() }}
         run: python windows/test_claw.py e2e
+      - name: Report a Bug sends the text and no secret
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py report
       - name: Build keycondom.exe (Python inside, no Python needed on the user's computer)
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -91,6 +94,7 @@ jobs:
             out/put.png
             out/bin.png
             out/e2e-*.png
+            out/report*.png
       - uses: actions/upload-artifact@v4
         with:
           name: key-condom-windows

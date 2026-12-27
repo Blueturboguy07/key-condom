@@ -17,6 +17,7 @@
 //   claw clipset           put stdin (UTF-8) on the clipboard, not in the clipboard history
 //   claw clipclear         clear the clipboard
 //   claw ancestors <pid>   JSON: the pid and the pids of all its parents
+//   claw report [page]     the window "Report a Bug" (report.cs)
 //   claw frames <dir>      draw test sheets to PNG files, no window
 using System;
 using System.Collections.Generic;
@@ -2462,12 +2463,13 @@ namespace KeyCondom
         {
             Native.MakeDpiAware();
             string cmd = args.Length > 0 ? args[0] : "";
-            if (cmd != "daemon") Out.Init();
+            if (cmd != "daemon" && cmd != "report") Out.Init();
             try
             {
                 switch (cmd)
                 {
                     case "daemon": return Overlay.Run();
+                    case "report": return Report.Run(args.Length > 1 ? args[1] : "");
                     case "rect": return Ax.CmdRect();
                     case "fields": return Ax.CmdFields();
                     case "focus": if (args.Length > 1) return Ax.CmdFocus(args[1]); break;
@@ -2486,7 +2488,7 @@ namespace KeyCondom
                 Out.Err("claw: " + e.GetType().Name + ": " + e.Message);
                 return 1;
             }
-            Out.Err("usage: claw daemon|rect|fields|focus <sel>|value <sel>|pastekey|trust|clipget|clipset|clipclear|ancestors <pid>|frames <dir>");
+            Out.Err("usage: claw daemon|rect|fields|focus <sel>|value <sel>|pastekey|trust|clipget|clipset|clipclear|ancestors <pid>|report|frames <dir>");
             return 64;
         }
     }

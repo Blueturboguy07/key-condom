@@ -13,8 +13,8 @@ if [ ! -d "$SP/Sparkle.framework" ]; then      # the official Sparkle release, c
 fi
 # the tool: one binary for Apple silicon and Intel, no Sparkle in it
 for A in arm64 x86_64; do
-  swiftc -O claw.swift -target $A-apple-macos12.0 -o claw.$A
-  swiftc -O claw.swift -D SPARKLE -F "$SP" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -target $A-apple-macos12.0 -o app.$A
+  swiftc -O claw.swift PublikReport.swift -target $A-apple-macos12.0 -o claw.$A
+  swiftc -O claw.swift PublikReport.swift -D SPARKLE -F "$SP" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -target $A-apple-macos12.0 -o app.$A
 done
 lipo -create claw.arm64 claw.x86_64 -output claw
 lipo -create app.arm64 app.x86_64 -output app.bin

@@ -380,6 +380,30 @@ def gate():
     count_use(publik)
 
 
+# ---------- Report a Bug (Windows; the Mac app has a button in its windows) ----------
+
+def person():
+    """Windows: a person types in this window. An agent reads and writes through a pipe."""
+    return bool(WIN and sys.stdin and sys.stdin.isatty())
+
+
+def open_report(page=""):
+    """The window "Report a Bug" of claw.exe. It gets the name of the step, no text and no key."""
+    if not CLAW.exists():
+        die("claw.exe is not here. Run: keycondom setup")
+    subprocess.Popen([str(CLAW), "report", page], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, **DETACHED)
+
+
+def ask(question, page=""):
+    """input() for the first-run steps. On Windows the answer b opens Report a Bug, and the question comes again."""
+    while True:
+        answer = input(question).strip().lower()
+        if not (WIN and answer == "b"):
+            return answer
+        open_report(page)
+
+
 class LoginUI:
     """The gate of publik.py for `keycondom login`: the command is the click on Sign in with publik."""
 
@@ -396,12 +420,17 @@ class LoginUI:
             die("The sign-in window closed before the sign-in was complete. Run: keycondom login")
         print(f'{screen["title"]}\n{screen["body"]}' + (f'\n{screen["note"]}' if screen["note"] else ""), flush=True)
         if self.asked > 1:          # browser: the link is open, wait for the person
-            stop.wait()
+            while not stop.wait(0.2 if person() else None):
+                import msvcrt       # b also works here, because a person who cannot sign in must be able to report that
+                if msvcrt.kbhit() and msvcrt.getwch() in "bB":
+                    open_report("signin")
             return None
         return "sign_in"
 
     def _window(self, embed_url):
-        r = subprocess.run([str(CLAW), "signin", embed_url], capture_output=True, text=True, **QUIET)
+        import publik
+        r = subprocess.run([str(CLAW), "signin", embed_url], capture_output=True, text=True,
+                           env={**os.environ, "KEYCONDOM_VERSION": publik.APP_VERSION}, **QUIET)
         return "done" if r.returncode == 0 else "closed"
 
     def open_url(self, url):
@@ -527,19 +556,27 @@ def cmd_refresh(a):
 def cmd_onboard(a):
     """The first-run flow in a terminal: sign in, pick the agent, add the skill. Windows uses this; the Mac has the app window too."""
     import publik
-    ask = lambda q: input(q).strip().lower()
-    print("Key Condom\n\nYour keys do not leave this computer.\n"
+    import shutil
+    # Windows has no app window: the bug button is a line at the top right of this one
+    bug = "Report a Bug: type b, then Enter" if person() else ""
+    print("Key Condom" + bug.rjust(max(shutil.get_terminal_size().columns - 11, len(bug) + 2)))
+    print("\nYour keys do not leave this computer.\n"
           "- Key Condom sends no key to publik, to us, or to any server.\n"
           f"- A key stays in {'a file that Windows encrypts for your account' if WIN else 'the macOS Keychain'} and deletes itself after 15 minutes.\n"
-          "- publik gets only your sign-in and a count that you used the app.\n")
+          "- publik gets only your sign-in, a count that you used the app and the bug reports that you send.\n")
     print(f"This computer: {'Windows' if WIN else 'Mac'}.\n")
     if publik._app_token() and not (time.time() - gate_state().get("claimed_at", 0) < GATE_RECHECK_S):
         print("Step 1. Sign in with publik.")
-        cmd_login(a)
+        try:
+            cmd_login(a)
+        except SystemExit:
+            if person():        # this window closes with the program: a person must be able to read the error and to report it
+                ask("\nPress Enter to close this window: ", "signin")
+            raise
     print("\nStep 2. Which agent do you use?\n  1. Claude Code\n  2. Codex\n  3. Both")
     pick = ""
     while pick not in ("1", "2", "3"):
-        pick = ask("Type 1, 2 or 3 and press Enter: ")
+        pick = ask("Type 1, 2 or 3 and press Enter: ", "agent")
     a.claude, a.codex, a.json = pick in ("1", "3"), pick in ("2", "3"), False
     print("\nStep 3. Add Key Condom to your agent.")
     cmd_integrate(a)
@@ -551,7 +588,7 @@ def cmd_onboard(a):
             if not WIN:
                 print(f"  3. macOS asks for the Accessibility permission the first time. Allow it for the app that runs {agent}.")
     if FROZEN:
-        input("\nDone. Press Enter to close this window.")
+        ask("\nDone. Press Enter to close this window.", "done")
 
 
 # ---------- commands ----------
@@ -704,9 +741,9 @@ def cmd_setup(a):
         print("Ready. Windows needs no permission for Key Condom.")
         return
     src = CLAW.with_suffix(".swift")
-    if not CLAW.exists() or CLAW.stat().st_mtime < src.stat().st_mtime:
+    if not CLAW.exists() or any(CLAW.stat().st_mtime < f.stat().st_mtime for f in (src, HERE / "PublikReport.swift")):
         print("Building the animation...")
-        r = subprocess.run(["swiftc", "-O", str(src), "-o", str(CLAW)], capture_output=True, text=True)
+        r = subprocess.run(["swiftc", "-O", str(src), str(HERE / "PublikReport.swift"), "-o", str(CLAW)], capture_output=True, text=True)
         if r.returncode != 0:
             die("the build failed:\n" + r.stderr[-2000:])
     info = claw_json("trust") or {}
@@ -902,6 +939,8 @@ def main():
     s_int.set_defaults(fn=cmd_integrate)
     sub.add_parser("refresh", help="Update the installed command and skill files from this copy").set_defaults(fn=cmd_refresh)
     sub.add_parser("onboard", help="First-run steps in the terminal: sign in, pick the agent, add the skill").set_defaults(fn=cmd_onboard)
+    if WIN:
+        sub.add_parser("report", help='open the window "Report a Bug"').set_defaults(fn=lambda a: open_report())
     sub.add_parser("login", help="Sign in with publik (a window opens for the person)").set_defaults(fn=cmd_login)
     sub.add_parser("setup", help="build the animation and ask for the Accessibility permission").set_defaults(fn=cmd_setup)
     s = sub.add_parser("demo", help="show the animation: it wraps a fake key at the pointer and puts it in at the pointer")
@@ -916,7 +955,7 @@ def main():
     sub.add_parser("wipe", help="delete all keys").set_defaults(fn=cmd_wipe)
 
     a = p.parse_args()
-    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate", "onboard", "refresh", "demo"):
+    if a.command not in ("login", "setup", "drop", "wipe", "status", "integrate", "onboard", "refresh", "demo", "report"):
         gate()
     purge_expired()
     a.fn(a)

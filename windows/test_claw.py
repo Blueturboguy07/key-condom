@@ -2,7 +2,7 @@
 
 Only FAKE values are used. The tests print lengths and yes/no results, never a field value.
 
-    python windows/test_claw.py frames|helper|overlay|e2e
+    python windows/test_claw.py frames|helper|overlay|e2e|report
 """
 import json
 import os
@@ -253,8 +253,62 @@ def e2e():
         form.kill()
 
 
+def report():
+    """Report a Bug: a person writes and sends. The report holds the text and the lines of the window, and no secret."""
+    import ctypes
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    got = {}
+
+    class Publik(BaseHTTPRequestHandler):       # this computer answers like publik: the real server is never called
+        def do_POST(self):
+            got.update(path=self.path, body=self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8", "replace"))
+            answer = b'{"ok":true,"statusPath":"/reports/test"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Publik)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    home = WORK / "home-report"
+    shutil.rmtree(home, ignore_errors=True)
+    (home / "claw").mkdir(parents=True)
+    (home / "index.json").write_text(json.dumps({"name-of-a-key": {"created": time.time(), "ttl": 900, "len": 27}}))
+    (home / "claw" / "daemon.log").write_text("line-of-a-log\n")
+    text = "The animation stops over the field."
+    window = subprocess.Popen([str(CLAW), "report", "signin"],
+                              env=dict(os.environ, KEYCONDOM_HOME=str(home), PUBLIK_ORIGIN=f"http://127.0.0.1:{server.server_port}"))
+    try:
+        time.sleep(4)       # the window opens, and the text has the focus
+        check(by_label((claw_json("fields") or {}).get("fields", []), "Email (optional)") is not None, "report: the window is the front window")
+        claw("clipset", data=text.encode())
+        claw("pastekey")
+        time.sleep(0.5)
+        claw("clipset", data=b"text-of-the-clipboard")
+        shot("report.png")
+        for key, up in ((0x11, 0), (0x0D, 0), (0x0D, 2), (0x11, 2)):        # Ctrl+Enter sends
+            ctypes.windll.user32.keybd_event(key, 0, up, 0)
+        end = time.time() + 15
+        while time.time() < end and not got:
+            time.sleep(0.1)
+        time.sleep(1)
+        shot("report-sent.png")
+        body, version = got.get("body", ""), (ROOT / "VERSION").read_text().strip()
+        print(body)
+        check(got.get("path") == "/api/report" and f'name="appSlug"\r\n\r\nkey-condom\r\n' in body, "report: it goes to /api/report for key-condom")
+        check(f"{text}\n\nKey Condom {version} on Windows " in body and "Pages: Sign in" in body, f"report: the text, then version {version} and the page")
+        check(not any(s in body for s in ("name-of-a-key", "line-of-a-log", "text-of-the-clipboard")), "report: no name of a key, no log and no clipboard text")
+    finally:
+        claw("clipclear")
+        window.kill()
+
+
 if __name__ == "__main__":
-    tests = {"frames": frames, "helper": helper, "overlay": overlay, "e2e": e2e}
+    tests = {"frames": frames, "helper": helper, "overlay": overlay, "e2e": e2e, "report": report}
     name = sys.argv[1] if len(sys.argv) > 1 else ""
     if name not in tests:
         sys.exit("usage: test_claw.py " + "|".join(tests))
