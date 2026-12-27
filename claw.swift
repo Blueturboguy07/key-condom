@@ -1307,7 +1307,7 @@ func runDaemon() {
 // ---------------------------------------------------------------- Sign in with publik
 
 /// The publik sign-in page in a window of this app. No browser opens. The session is in memory only.
-final class SignIn: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+final class SignIn: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, NSToolbarDelegate {
     var done = false
     weak var main: WKWebView?
     var popups: [(NSWindow, WKWebView)] = []
@@ -1337,10 +1337,44 @@ final class SignIn: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelega
     func webViewDidClose(_ webView: WKWebView) {
         if let i = popups.firstIndex(where: { $0.1 === webView }) { let w = popups.remove(at: i).0; w.delegate = nil; w.close() }
     }
+    // the bug button in the title bar: a person who cannot sign in can report that
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, .init("bug")] }
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, .init("bug")] }
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.label = "Report a Bug"
+        item.view = PublikReport.barButton()
+        return item
+    }
     func windowWillClose(_ notification: Notification) {
         let w = notification.object as? NSWindow
         if let i = popups.firstIndex(where: { $0.0 === w }) { popups.remove(at: i); return }      // a person closed the small window
         print(done ? "done" : "closed"); exit(done ? 0 : 1)
+    }
+}
+
+/// Without an Edit menu, Cmd+V does not paste into a page or into the report.
+func editMenu() -> NSMenuItem {
+    let edit = NSMenu(title: "Edit"), item = NSMenuItem()
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    item.submenu = edit
+    return item
+}
+
+/// "Report a Bug" (PublikReport.swift). It gets the names of the pages and the publik install key.
+/// It gets no error text and no log: such a text can hold a key, the name of a key or the address of a page.
+func setUpReport() {
+    let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/publik/apps/key-condom.json")
+    let origin = ProcessInfo.processInfo.environment["PUBLIK_ORIGIN"]       // tests only, as in publik.py
+    MainActor.assumeIsolated {
+        PublikReport.installKey = {
+            let c = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            return (c?["key"] as? String).flatMap { $0.hasPrefix("pk_") ? $0 : nil }
+        }
+        if let origin, let url = URL(string: origin + "/api/report") { PublikReport.address = url }
     }
 }
 
@@ -1354,13 +1388,10 @@ func runSignIn(_ text: String) {
     }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    // Edit menu: without it Cmd+V does not paste the emailed code into the page
-    let menu = NSMenu(), edit = NSMenu(title: "Edit"), item = NSMenuItem()
-    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-    item.submenu = edit; menu.addItem(item); app.mainMenu = menu
+    let menu = NSMenu()
+    menu.addItem(editMenu()); app.mainMenu = menu
+    setUpReport()
+    PublikReport.page("Sign-in window")
 
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
@@ -1373,6 +1404,10 @@ func runSignIn(_ text: String) {
     window.title = "Sign in with publik"
     window.contentView = web
     window.delegate = handler
+    let bar = NSToolbar(identifier: "signin")
+    bar.delegate = handler
+    window.toolbarStyle = .unifiedCompact
+    window.toolbar = bar
     window.isReleasedWhenClosed = false
     window.center()
     web.load(URLRequest(url: url))
@@ -1390,9 +1425,15 @@ func runSignIn(_ text: String) {
 
 // ---------------------------------------------------------------- the app window
 
+/// The page of the first-run window. The animation is another program, and it takes the front from this window.
+/// Without this line the first click after it only brings the window back, and the button under it does nothing.
+final class PageView: WKWebView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// The first-run window: sign in, then add Key Condom to Claude Code or Codex. The page is app.html.
 /// The window holds no key and reads no key. It only runs keycondom.py status / login / integrate / demo.
-final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
+final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate, NSApplicationDelegate {
     let dir: URL
     weak var web: WKWebView?
     init(dir: URL) { self.dir = dir }
@@ -1425,6 +1466,12 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
             place = ["--at", "\(Int(x)),\(Int(y)),\(Int(r[2])),\(Int(r[3]))"]
         }
         if op == "quit" { NSApp.terminate(nil); return }
+        if op == "report" { PublikReport.present(); return }
+        if op == "page" {       // the report says which pages were open: these names only, never a text from the page
+            let names = ["signin": "Sign in", "os": "Choose the computer", "agent": "Choose the agent", "steps": "Add to the agent", "demo": "Demo"]
+            if let name = names[m["name"] as? String ?? ""] { PublikReport.page(name) }
+            return
+        }
         DispatchQueue.global().async {
             var reply = "{}"
             switch op {
@@ -1447,6 +1494,8 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
     }
     // terminate, not exit: Sparkle installs a downloaded update when the app quits
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
+    // the menu of the icon in the Dock
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? { PublikReport.dockMenu() }
 }
 
 /// The folder of keycondom.py and app.html: Contents/Resources in an app bundle, else the folder of this binary.
@@ -1472,14 +1521,17 @@ func runApp() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { updates.updater.checkForUpdatesInBackground() }
     #endif
     main.addItem(withTitle: "Quit Key Condom", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    item.submenu = main; menu.addItem(item); app.mainMenu = menu
+    item.submenu = main; menu.addItem(item); menu.addItem(editMenu()); app.mainMenu = menu
+    setUpReport()
+    MainActor.assumeIsolated { PublikReport.addToHelpMenu() }
 
     let bridge = AppBridge(dir: dir)
+    app.delegate = bridge
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
     config.userContentController.add(bridge, name: "kc")
     let frame = NSRect(x: 0, y: 0, width: 600, height: 790)
-    let web = WKWebView(frame: frame, configuration: config)
+    let web = PageView(frame: frame, configuration: config)
     web.navigationDelegate = bridge
     bridge.web = web
     let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
@@ -1568,22 +1620,26 @@ func runFrames(_ dir: String) {
 
 // ---------------------------------------------------------------- main
 
-let args = CommandLine.arguments
-switch args.count > 1 ? args[1] : "" {
-case "daemon": runDaemon()
-case "rect": cmdRect()
-case "fields": cmdFields()
-case "focus" where args.count > 2: cmdFocus(args[2])
-case "value" where args.count > 2: cmdValue(args[2])
-case "pastekey": cmdPasteKey()
-case "trust":
-    let ok = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    emit(["trusted": ok])
-case "app": runApp()
-case "" where CommandLine.arguments[0].contains(".app/Contents/MacOS/"): runApp()
-case "signin" where args.count > 2: runSignIn(args[2])
-case "frames" where args.count > 2: runFrames(args[2])
-default:
-    FileHandle.standardError.write("usage: claw daemon|rect|fields|focus <sel>|value <sel>|pastekey|trust|signin <url>|frames <dir>\n".data(using: .utf8)!)
-    exit(64)
+@main struct Claw {
+    static func main() {
+        let args = CommandLine.arguments
+        switch args.count > 1 ? args[1] : "" {
+        case "daemon": runDaemon()
+        case "rect": cmdRect()
+        case "fields": cmdFields()
+        case "focus" where args.count > 2: cmdFocus(args[2])
+        case "value" where args.count > 2: cmdValue(args[2])
+        case "pastekey": cmdPasteKey()
+        case "trust":
+            let ok = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+            emit(["trusted": ok])
+        case "app": runApp()
+        case "" where CommandLine.arguments[0].contains(".app/Contents/MacOS/"): runApp()
+        case "signin" where args.count > 2: runSignIn(args[2])
+        case "frames" where args.count > 2: runFrames(args[2])
+        default:
+            FileHandle.standardError.write("usage: claw daemon|rect|fields|focus <sel>|value <sel>|pastekey|trust|signin <url>|frames <dir>\n".data(using: .utf8)!)
+            exit(64)
+        }
+    }
 }

@@ -10,6 +10,7 @@ The picture is from the automated test. The token in it is fake.
 - A clear plastic condom hovers on the screen. It wraps the key and goes into the field with it.
 - The key stays in the macOS Keychain. On Windows it stays in a file that Windows encrypts for your account (DPAPI).
 - Key Condom sends no key to any server.
+- The bug button opens Report a Bug. A report holds your text, your pictures and the lines that the page shows. It holds no key, no name of a key, no clipboard text and no log.
 - Each command prints the name and the length of the key. It never prints the key.
 - A key deletes itself after 15 minutes.
 
@@ -51,6 +52,7 @@ Facts:
 | `keycondom write NAME --file .env --var OPENAI_API_KEY` | Writes `VAR=key` into an env file. |
 | `keycondom run -e VAR=NAME -- CMD` | Runs `CMD` with the key in `$VAR`. Masks the key in the output. |
 | `keycondom login` | Opens the Sign in with publik window. |
+| `keycondom report` | Windows: opens the window Report a Bug. On the Mac, use the bug button of the app. |
 | `keycondom list` | Shows names, lengths and expiry times. |
 | `keycondom drop NAME` / `keycondom wipe` | Deletes one key / all keys. |
 

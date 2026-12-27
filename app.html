@@ -25,6 +25,9 @@ h2{font-size:19px;margin:0 0 6px}
 .dots i{width:26px;height:4px;border-radius:2px;background:var(--line)}
 .dots i.on{background:var(--red)}
 button{font:inherit;font-weight:600;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--ink);padding:10px 16px;cursor:pointer}
+.top{float:right;display:flex;align-items:center;gap:10px;margin:2px -32px 0 0}
+#bug{width:36px;height:36px;flex:none;padding:0;border-radius:50%;display:grid;place-items:center}
+#bug svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 button.main{background:var(--red);border-color:var(--red);color:#fff}
 button:disabled{opacity:.5;cursor:default}
 .pick{display:flex;gap:10px;margin:12px 0 4px}
@@ -39,7 +42,8 @@ ol li{margin:5px 0}
 h3{font-size:15px;margin:16px 0 0}
 code{font:12.5px ui-monospace,Menlo,monospace;background:#f0eff0;border-radius:5px;padding:1px 5px;-webkit-user-select:text;user-select:text}
 </style></head><body><main>
-<button id="demo" style="float:right;margin-top:2px" onclick="demo()">Show the animation</button>
+<div class="top"><button id="demo" onclick="demo()">Show the animation</button>
+<button id="bug" aria-label="Report a Bug" title="Report a Bug" onclick="tell('report')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12a4 4 0 0 1 8 0v4a4 4 0 0 1-8 0Z M12 12v8 M9.5 8.3a2.5 2.5 0 0 1 5 0 M8 14H3.5 M20.5 14H16 M8.3 10.8 5 8.5 M15.7 10.8 19 8.5 M8.5 17.8 5.5 20 M15.5 17.8l3 2.2"/></svg></button></div>
 <h1>Key Condom</h1>
 <p class="tag">Your agent moves an API key. Your agent never sees the key.</p>
 <div class="safe"><b>Your keys do not leave this Mac.</b>
@@ -47,7 +51,7 @@ code{font:12.5px ui-monospace,Menlo,monospace;background:#f0eff0;border-radius:5
 <li>Key Condom sends no key to publik, to us, or to any server.</li>
 <li>A key stays in the macOS Keychain and deletes itself after 15 minutes.</li>
 <li>The animation shows random characters. It never gets the key.</li>
-<li>publik gets only your sign-in and a count that you used the app: app name, version and system.</li>
+<li>publik gets only your sign-in, a count that you used the app (name, version, system) and the bug reports that you send.</li>
 </ul></div>
 <div class="card"><div class="dots" id="dots"></div><div id="step"></div></div>
 </main>
@@ -63,6 +67,7 @@ function call(op, args) {
   }
   return new Promise(done => { const id = ++seq; waiting[id] = done; native.postMessage({id, op, args: args || []}); });
 }
+const tell = (op, name) => { if (native) native.postMessage({id: 0, op, name}); };    // no answer comes back
 const S = {page: test.get("page") || "signin", os: test.get("os") || null, agent: test.get("agent") || null, status: {}, busy: false, error: "", added: test.get("added") === "1"};
 const $ = h => { document.getElementById("step").innerHTML = h; };
 const pages = ["signin", "os", "agent", "steps"];
@@ -94,6 +99,7 @@ function callAt(op, id) {
   return new Promise(done => { const n = ++seq; waiting[n] = done; native.postMessage({id: n, op, args: [], rect: rectOf(id)}); });
 }
 function demoView(note) {
+  tell("page", "demo");
   document.getElementById("dots").innerHTML = "";
   $(`<h2>The demo</h2><p class="note" id="dnote">${note}</p>
     <div class="fake"><div class="bar"><i></i><i></i><i></i><span>dashboard.example.com/api-keys</span></div>
@@ -119,6 +125,7 @@ async function demo() {
   document.getElementById("dback").disabled = false; document.getElementById("dagain").disabled = false;
 }
 function draw() {
+  tell("page", S.page);
   document.getElementById("demo").style.visibility = "visible";
   const at = pages.indexOf(S.page);
   document.getElementById("dots").innerHTML = pages.map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("");

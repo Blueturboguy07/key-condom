@@ -12,7 +12,7 @@ jobs:
       - name: Build
         run: |
           mkdir -p "$RUNNER_TEMP/tok" && mv publik-app-token.txt "$RUNNER_TEMP/tok/"   # tests run with no app token: no sign-in on a runner
-          swiftc -O claw.swift -o claw
+          swiftc -O claw.swift PublikReport.swift -o claw
           ./build-app.sh
           ./claw frames out && ls out
       - name: Outcome test (fake token, local page)
