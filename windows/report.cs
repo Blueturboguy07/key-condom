@@ -3,6 +3,7 @@
 // the store, the clipboard, a log or another window: such a text can hold a key, or the name of a key.
 //
 //   claw report [signin|agent|done]      the word is the step of "keycondom onboard" that was open
+//   claw step menu|command               the card "Found a bug? Have an idea?", one time, at the end of "keycondom onboard"
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -44,6 +45,24 @@ namespace KeyCondom
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new ReportForm(step));
+            }
+            return 0;
+        }
+
+        /// The card shows one time. The file says that a person closed it.
+        static string StepMark { get { return Path.Combine(Ax.Home(), "feedback-step"); } }
+        public static int RunStep(string place)
+        {
+            bool first;
+            using (Mutex one = new Mutex(true, "KeyCondomStep", out first))
+            {
+                if (!first || File.Exists(StepMark)) return 0;
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                StepForm card = new StepForm(place);
+                Application.Run(card);
+                try { Directory.CreateDirectory(Ax.Home()); File.WriteAllText(StepMark, ""); } catch (Exception) { }
+                if (card.Send) Process.Start(Assembly.GetExecutingAssembly().Location, "report done");
             }
             return 0;
         }
@@ -323,13 +342,13 @@ namespace KeyCondom
             text.Text = Report.Draft;
             text.Select(text.TextLength, 0);
 
-            Words("What went wrong?", 15, true, Look.Ink, 0);
-            Put(new Entry(text, "What went wrong?", "What did you do? What happened? What did you expect?", 156), 8);
+            Words("What went wrong, or what is your idea?", 15, true, Look.Ink, 0);
+            Put(new Entry(text, "What went wrong, or what is your idea?", "What did you do? What happened? What do you want to see?", 156), 8);
             Words("Screenshots (optional)", 15, true, Look.Ink, 20);
             shots.Size = new Size(Look.U(448), Look.U(96));
             Put(shots, 8);
             Words("Email (optional)", 15, true, Look.Ink, 20);
-            Put(new Entry(mail, "Email (optional)", "We write to you when it is fixed", 44), 8);
+            Put(new Entry(mail, "Email (optional)", "We will respond to you within 24 hours", 44), 8);
             Words("Also sent:\n" + details + (key == null ? "" : "\nThe publik sign-in key of this app. With it we can answer to your publik account. It is not one of your API keys.")
                 + "\nNothing else is sent: no API key, no name of a key, no clipboard text and no log. Do not put a key in the text or in a picture.", 12.5, false, Look.Mute, 20);
             y += Look.U(16);
@@ -478,9 +497,90 @@ namespace KeyCondom
             body.Enabled = true;
             Label done = new Label { Text = "Report sent", Font = Look.Type(20, true) };
             Label thanks = new Label { Text = "Thank you. It is now with the people who build Key Condom.", Font = Look.Type(14, false), ForeColor = Look.Mute };
-            foreach (Label l in new[] { done, thanks }) { l.TextAlign = ContentAlignment.MiddleCenter; l.Size = new Size(body.Width, l.Font.Height + Look.U(6)); body.Controls.Add(l); }
+            Label reply = new Label { Text = mail.Text.Trim().Length == 0 ? "" : "We will respond to you within 24 hours.", Font = thanks.Font, ForeColor = Look.Mute };
+            foreach (Label l in new[] { done, thanks, reply }) { l.TextAlign = ContentAlignment.MiddleCenter; l.Size = new Size(body.Width, l.Font.Height + Look.U(6)); body.Controls.Add(l); }
             done.Top = h / 2 - done.Height;
             thanks.Top = done.Bottom + Look.U(6);
+            reply.Top = thanks.Bottom;
+        }
+    }
+
+    // ------------------------------------------------------------ the card "Found a bug? Have an idea?"
+
+    /// The bug of app.html in its circle.
+    class BugPicture : Control
+    {
+        public BugPicture() { DoubleBuffered = true; Size = new Size(Look.U(56), Look.U(56)); TabStop = false; }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Look.Round(this, Width / 2))
+            using (Pen line = new Pen(Look.Edge, Look.U(1))) { g.FillPath(Brushes.White, p); g.DrawPath(line, p); }
+            float k = Look.U(32) / 24f, at = (Width - Look.U(32)) / 2f;
+            g.TranslateTransform(at, at);
+            g.ScaleTransform(k, k);
+            using (Pen pen = new Pen(Look.Ink, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (GraphicsPath body = new GraphicsPath())
+            {
+                body.AddArc(8, 8, 8, 8, 180, 180); body.AddArc(8, 12, 8, 8, 0, 180); body.CloseFigure();
+                g.DrawPath(pen, body);
+                g.DrawArc(pen, 9.5f, 5.8f, 5, 5, 180, 180);
+                foreach (float[] l in new[] { new[] { 12f, 12, 12, 20 }, new[] { 8f, 14, 3.5f, 14 }, new[] { 20.5f, 14, 16, 14 }, new[] { 8.3f, 10.8f, 5, 8.5f },
+                                              new[] { 15.7f, 10.8f, 19, 8.5f }, new[] { 8.5f, 17.8f, 5.5f, 20 }, new[] { 15.5f, 17.8f, 18.5f, 20 } })
+                    g.DrawLine(pen, l[0], l[1], l[2], l[3]);
+            }
+        }
+    }
+
+    class StepForm : Form
+    {
+        public bool Send;
+        int y = Look.U(24);
+
+        public StepForm(string place)
+        {
+            Text = "Key Condom";
+            BackColor = Look.Paper;
+            ForeColor = Look.Ink;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = MinimizeBox = false;
+            ShowIcon = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            KeyPreview = true;
+            const string title = "Found a bug? Have an idea?";
+            AccessibleName = title;
+            Put(new BugPicture(), 0);
+            Words(title, 20, true, 14);
+            Words((place == "menu" ? "Open \"Key Condom - Report a Bug\" in the Start menu at any time." : "Run \"keycondom report\" at any time.")
+                + " Tell us what is broken, what you miss, or what you think of Key Condom.", 14, false, 12);
+            Words("Leave your email, and we will respond to you within 24 hours.", 14, true, 12);
+            Push send = new Push("Send Feedback", "Send Feedback", 190, 46, 23, false, false), ok = new Push("Got It", "Got It", 190, 46, 23, true, false);
+            ok.TabIndex = 0;
+            send.TabIndex = 1;
+            Put(send, 24);
+            ok.Location = new Point(Look.U(226), send.Top);
+            send.Left = Look.U(24);
+            Controls.Add(ok);
+            ClientSize = new Size(Look.U(440), send.Bottom + Look.U(24));
+            AcceptButton = ok;
+            send.Click += delegate { Send = true; Close(); };
+            ok.Click += delegate { Close(); };
+            KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; Close(); } };
+            Shown += delegate { Activate(); ok.Focus(); };
+        }
+        void Put(Control c, int gap)
+        {
+            y += Look.U(gap);
+            c.Location = new Point((Look.U(440) - c.Width) / 2, y);
+            Controls.Add(c);
+            y = c.Bottom;
+        }
+        void Words(string words, double size, bool bold, int gap)
+        {
+            Label l = new Label { Text = words, Font = Look.Type(size, bold), TextAlign = ContentAlignment.TopCenter, UseMnemonic = false };
+            l.Size = new Size(Look.U(392), l.GetPreferredSize(new Size(Look.U(392), 0)).Height);
+            Put(l, gap);
         }
     }
 }

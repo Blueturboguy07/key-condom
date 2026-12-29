@@ -32,6 +32,9 @@ jobs:
       - name: Report a Bug sends the text and no secret
         if: ${{ !cancelled() }}
         run: python windows/test_claw.py report
+      - name: The card "Found a bug? Have an idea?" shows one time
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py step
       - name: Build keycondom.exe (Python inside, no Python needed on the user's computer)
         if: ${{ !cancelled() }}
         shell: pwsh

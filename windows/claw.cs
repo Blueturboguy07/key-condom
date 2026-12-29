@@ -2463,13 +2463,14 @@ namespace KeyCondom
         {
             Native.MakeDpiAware();
             string cmd = args.Length > 0 ? args[0] : "";
-            if (cmd != "daemon" && cmd != "report") Out.Init();
+            if (cmd != "daemon" && cmd != "report" && cmd != "step") Out.Init();
             try
             {
                 switch (cmd)
                 {
                     case "daemon": return Overlay.Run();
                     case "report": return Report.Run(args.Length > 1 ? args[1] : "");
+                    case "step": return Report.RunStep(args.Length > 1 ? args[1] : "");
                     case "rect": return Ax.CmdRect();
                     case "fields": return Ax.CmdFields();
                     case "focus": if (args.Length > 1) return Ax.CmdFocus(args[1]); break;
@@ -2488,7 +2489,7 @@ namespace KeyCondom
                 Out.Err("claw: " + e.GetType().Name + ": " + e.Message);
                 return 1;
             }
-            Out.Err("usage: claw daemon|rect|fields|focus <sel>|value <sel>|pastekey|trust|clipget|clipset|clipclear|ancestors <pid>|report|frames <dir>");
+            Out.Err("usage: claw daemon|rect|fields|focus <sel>|value <sel>|pastekey|trust|clipget|clipset|clipclear|ancestors <pid>|report|step|frames <dir>");
             return 64;
         }
     }

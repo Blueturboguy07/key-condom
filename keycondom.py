@@ -395,6 +395,13 @@ def open_report(page=""):
                      stderr=subprocess.DEVNULL, **DETACHED)
 
 
+def show_step():
+    """Windows: the card "Found a bug? Have an idea?" of claw.exe, at the end of the first run. claw.exe shows it one time."""
+    if person() and CLAW.exists():
+        subprocess.Popen([str(CLAW), "step", "menu" if FROZEN else "command"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, **DETACHED)
+
+
 def ask(question, page=""):
     """input() for the first-run steps. On Windows the answer b opens Report a Bug, and the question comes again."""
     while True:
@@ -587,6 +594,7 @@ def cmd_onboard(a):
                   "     Copy my API key from this page into the .env file with Key Condom.")
             if not WIN:
                 print(f"  3. macOS asks for the Accessibility permission the first time. Allow it for the app that runs {agent}.")
+    show_step()
     if FROZEN:
         ask("\nDone. Press Enter to close this window.", "done")
 
