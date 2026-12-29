@@ -345,11 +345,12 @@ def step():
     card, mark = start("home-step-3", "menu")
     press(0x09)
     press(0x20)     # Tab, Space: Send Feedback
-    check(ends(card) and mark.exists(), "step: Send Feedback closes the card")
     time.sleep(3)
-    check(by_label((claw_json("fields") or {}).get("fields", []), "Email (optional)") is not None, "step: Send Feedback opens the report window")
+    check(mark.exists(), "step: Send Feedback closes the card")
+    check(by_label((claw_json("fields") or {}).get("fields", []), "Email (optional)") is not None, "step: the report window is in front")
     shot("report-from-step.png")
     press(0x1B)
+    check(ends(card), "step: Escape closes the report window, and the program ends")
 
 
 if __name__ == "__main__":

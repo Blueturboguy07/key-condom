@@ -16,6 +16,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -31,17 +32,23 @@ namespace KeyCondom
 
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
 
-        public static int Run(string step)
+        /// The name that the open report window holds, or null: another program has the window open, and it comes to the front.
+        static Mutex Alone()
         {
             bool first;
-            using (Mutex one = new Mutex(true, "KeyCondomReport", out first))
+            Mutex one = new Mutex(true, "KeyCondomReport", out first);
+            if (first) return one;
+            one.Dispose();
+            foreach (Process p in Process.GetProcessesByName(Process.GetCurrentProcess().ProcessName))
+                if (p.MainWindowTitle == Title) SetForegroundWindow(p.MainWindowHandle);
+            return null;
+        }
+
+        public static int Run(string step)
+        {
+            using (Mutex one = Alone())
             {
-                if (!first)     // the window is open already
-                {
-                    foreach (Process p in Process.GetProcessesByName(Process.GetCurrentProcess().ProcessName))
-                        if (p.MainWindowTitle == Title) SetForegroundWindow(p.MainWindowHandle);
-                    return 0;
-                }
+                if (one == null) return 0;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new ReportForm(step));
@@ -60,9 +67,18 @@ namespace KeyCondom
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 StepForm card = new StepForm(place);
-                Application.Run(card);
-                try { Directory.CreateDirectory(Ax.Home()); File.WriteAllText(StepMark, ""); } catch (Exception) { }
-                if (card.Send) Process.Start(Assembly.GetExecutingAssembly().Location, "report done");
+                ApplicationContext app = new ApplicationContext(card);
+                Mutex report = null;
+                card.FormClosing += delegate
+                {
+                    try { Directory.CreateDirectory(Ax.Home()); File.WriteAllText(StepMark, ""); } catch (Exception) { }
+                    // The report window opens while the card is still in front. After that, Windows opens it behind the other windows.
+                    if (!card.Send || (report = Alone()) == null) return;
+                    app.MainForm = new ReportForm("done");
+                    app.MainForm.Show();
+                };
+                Application.Run(app);
+                if (report != null) report.Dispose();
             }
             return 0;
         }
@@ -470,6 +486,7 @@ namespace KeyCondom
         void Send()
         {
             string words = text.Text.Replace("\r\n", "\n").Trim(), to = mail.Text.Trim();
+            if (to.Length > 0 && !Regex.IsMatch(to, @"^[^\s@]+@[^\s@]+\.[^\s@]+$")) { Say("Check the email address."); mail.Focus(); return; }
             sending = true;
             body.Enabled = false;
             Say(null);
