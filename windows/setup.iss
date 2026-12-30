@@ -26,3 +26,32 @@ Name: "{autoprograms}\Key Condom - Report a Bug"; Filename: "{app}\claw.exe"; Pa
 
 [Run]
 Filename: "{app}\keycondom.exe"; Parameters: "onboard"; Description: "Set up Key Condom (sign in and add it to your agent)"; Flags: postinstall nowait skipifsilent
+
+[Code]
+// An update: the person has the skill file already. The card "Found a bug? Have an idea?" opens after the installer, one time
+// (claw.exe keeps the mark). With "Set up Key Condom" ticked, the setup shows the card at its end.
+var
+  SetsUp: Boolean;
+
+function HasSkill: Boolean;
+var
+  Home: String;
+begin
+  Home := GetEnv('USERPROFILE');
+  Result := FileExists(Home + '\.claude\skills\key-condom\SKILL.md') or FileExists(Home + '\.codex\skills\key-condom\SKILL.md');
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  if CurPageID = wpFinished then
+    SetsUp := WizardForm.RunList.Checked[0];
+  Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if (CurStep = ssDone) and HasSkill and not SetsUp then
+    Exec(ExpandConstant('{app}\claw.exe'), 'step menu', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;

@@ -17,6 +17,10 @@ jobs:
           swiftc -O claw.swift PublikReport.swift -o claw
           ./build-app.sh
           ./claw frames out && ls out
+      - name: The card "Found a bug? Have an idea?" waits for Sparkle
+        run: |
+          swiftc -parse-as-library test/step.swift PublikReport.swift -F .sparkle -framework Sparkle -Xlinker -rpath -Xlinker "$PWD/.sparkle" -o "$RUNNER_TEMP/step-test"
+          "$RUNNER_TEMP/step-test"
       - name: Outcome test (fake token, local page)
         run: |
           set -x

@@ -1468,10 +1468,11 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
         if op == "quit" { NSApp.terminate(nil); return }
         if op == "report" { PublikReport.present(); return }
         if op == "step" { web?.evaluateJavaScript("window.__reply(\(id), '{\"due\":\(PublikReport.stepDue)}')", completionHandler: nil); return }
-        if op == "step_card" { PublikReport.showStepOnce(in: web?.window); return }
+        if op == "step_card" { PublikReport.showStepOnce(in: web?.window) { [weak self] in self?.demoIsOpen != true }; return }
         if op == "page" {       // the report says which pages were open: these names only, never a text from the page
             let names = ["signin": "Sign in", "os": "Choose the computer", "agent": "Choose the agent", "steps": "Add to the agent", "demo": "Demo", "feedback": "Found a bug"]
             stepIsOpen = m["name"] as? String == "feedback"
+            demoIsOpen = m["name"] as? String == "demo"
             if let name = names[m["name"] as? String ?? ""] { PublikReport.page(name) }
             return
         }
@@ -1495,6 +1496,8 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         decisionHandler(action.request.url?.isFileURL == true ? .allow : .cancel)
     }
+    /// The page with the animation is open: the card "Found a bug? Have an idea?" waits.
+    private var demoIsOpen = false
     /// The page "Found a bug? Have an idea?" is open. Every way out of it counts as seen: a button, the red button, Quit.
     private var stepIsOpen = false { didSet { if oldValue, !stepIsOpen { PublikReport.stepSeen() } } }
     func applicationWillTerminate(_ notification: Notification) { stepIsOpen = false }

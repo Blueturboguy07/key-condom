@@ -74,6 +74,25 @@ jobs:
           if (!(Test-Path "$env:USERPROFILE\.claude\skills\key-condom\SKILL.md") -or !(Test-Path "$env:USERPROFILE\.codex\skills\key-condom\SKILL.md")) { throw "no skill files" }
           & "$env:KEYCONDOM_HOME\bin\keycondom.cmd" list
           if ($LASTEXITCODE -ne 3) { throw "the sign-in gate must stop this command with exit 3, got $LASTEXITCODE" }
+          # an update of a finished setup: the card "Found a bug? Have an idea?" opens after the installer, one time
+          foreach ($first in $true, $false) {
+            $p = Start-Process dist\key-condom-setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -PassThru
+            $p.WaitForExit()
+            Start-Sleep 5
+            $card = Get-Process claw -ErrorAction SilentlyContinue
+            if ([bool]$card -ne $first) { throw "the card after the update: wanted $first, got $([bool]$card)" }
+            if ($first) {
+              Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+              $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $shot = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+              [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
+              New-Item -ItemType Directory -Force out | Out-Null
+              $shot.Save("$PWD\out\report-step-update.png")
+              $card.CloseMainWindow() | Out-Null
+              if (-not $card.WaitForExit(8000)) { throw "the card does not close" }
+              if (!(Test-Path "$env:KEYCONDOM_HOME\feedback-step")) { throw "no mark: the card comes again" }
+            }
+          }
           Write-Host "INSTALLER PASS"
           $items = @("claw.exe", "keycondom.py", "publik.py", "publik-app-token.txt", "skills")
           if (Test-Path install.cmd) { $items += "install.cmd" }

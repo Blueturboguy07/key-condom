@@ -216,6 +216,12 @@ import PhotosUI
         // The new window is 1 x 28 until SwiftUI lays it out. Without the real size it is not in the center.
         if let view = page.contentView { page.setContentSize(view.fittingSize) }
         page.center()
+        // The open panel of a menu bar app stays over this window: put the window beside it, on the side with more room.
+        if let panel = NSApp.windows.first(where: { $0.isVisible && $0.level > page.level && $0.frame.height > 100 && $0.frame.intersects(page.frame) }),
+           let room = panel.screen?.visibleFrame {
+            let left = panel.frame.minX - room.minX >= room.maxX - panel.frame.maxX
+            page.setFrameOrigin(NSPoint(x: left ? max(room.minX + 8, panel.frame.minX - page.frame.width - 16) : min(room.maxX - page.frame.width - 8, panel.frame.maxX + 16), y: page.frame.minY))
+        }
         page.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         page.orderFrontRegardless()
         page.makeKeyAndOrderFront(nil)
@@ -240,9 +246,10 @@ import PhotosUI
     /// The step for an AppKit app, one time: call it when the app has shown its first main window. It waits until the window is in front, has no sheet,
     /// and the person does nothing.
     /// A menu bar app gives nil when its panel opens: the step is a window of its own. A SwiftUI app uses `.publikFeedbackStep()`.
-    static func showStepOnce(in window: NSWindow?) {
+    /// `ready` gives false while a task of the app runs: the step waits.
+    static func showStepOnce(in window: NSWindow?, ready: @escaping () -> Bool = { true }) {
         let none = window == nil
-        Task { [weak window] in await waitForStep { none || window != nil ? openStep(on: window) : nil } }
+        Task { [weak window] in await waitForStep { none || window != nil ? ready() && openStep(on: window) : nil } }
     }
 
     /// The front window of a SwiftUI app, or nil for a menu bar app. An app with a Dock icon and no window on the screen waits for its window.
@@ -251,7 +258,7 @@ import PhotosUI
         return parent == nil && NSApp.activationPolicy() == .regular ? false : openStep(on: parent)
     }
     private static func openStep(on parent: NSWindow?) -> Bool {
-        if stepPage != nil || window?.isVisible == true || NSApp.modalWindow != nil || !isQuiet(parent) { return false }
+        if stepPage != nil || window?.isVisible == true || NSApp.modalWindow != nil || updateIsOpen || !isQuiet(parent) { return false }
         if let parent, !parent.isVisible || !parent.isKeyWindow || parent.attachedSheet != nil { return false }
         let page = ReportWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
         let view = StepBox(rootView: FeedbackStep { closeStep(send: $0) })
@@ -280,6 +287,10 @@ import PhotosUI
             return nil
         }
         return true
+    }
+    /// A window of the updater (Sparkle) is open. The step waits, and it does not open on that window.
+    private static var updateIsOpen: Bool {
+        NSApp.windows.contains { $0.isVisible && $0.windowController.flatMap { Bundle(for: type(of: $0)).bundleIdentifier }?.hasPrefix("org.sparkle-project") == true }
     }
     private static var ears: Any?, touched = 0.0, typed = 0.0
     /// False while a menu is open or a mouse button is down, and in the second after a key, a click or a scroll in this app (5 seconds after a key in a text):
@@ -557,7 +568,7 @@ private final class StepPage: UIHostingController<FeedbackStep> {
         [UIKeyCommand.inputEscape, "\r"].map {
             let key = UIKeyCommand(input: $0, modifierFlags: [], action: #selector(ok))
             key.wantsPriorityOverSystemBehavior = true
-            if #available(iOS 16, *) { key.repeatBehavior = .nonRepeatable } // a key that is still down is for the app
+            if #available(iOS 26, *) { key.repeatBehavior = .nonRepeatable } // a key that is still down is for the app. The header of Apple has no version for it: iOS 18 crashes
             return key
         }
     }
