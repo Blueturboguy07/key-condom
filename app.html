@@ -178,7 +178,7 @@ function draw() {
   if (known) S.page = "os";
   if (!S.os) S.os = "mac";
   S.due = due && !has;
-  draw();
+  if (!S.demo) draw();    // a person can press "Show the animation" before the answers are here: Back draws the page
   if (has && due && !test.get("autodemo")) tell("step_card");    // a person who has the app already: a card on this page
   if (test.get("autodemo")) setTimeout(demo, 1500);
 })();
