@@ -28,6 +28,8 @@ button{font:inherit;font-weight:600;border-radius:9px;border:1px solid var(--lin
 .top{float:right;display:flex;align-items:center;gap:10px;margin:2px -32px 0 0}
 #bug{width:36px;height:36px;flex:none;padding:0;border-radius:50%;display:grid;place-items:center}
 #bug svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.bug{width:56px;height:56px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;margin:0 0 12px}
+.bug svg{width:32px;height:32px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 button.main{background:var(--red);border-color:var(--red);color:#fff}
 button:disabled{opacity:.5;cursor:default}
 .pick{display:flex;gap:10px;margin:12px 0 4px}
@@ -70,7 +72,10 @@ function call(op, args) {
 const tell = (op, name) => { if (native) native.postMessage({id: 0, op, name}); };    // no answer comes back
 const S = {page: test.get("page") || "signin", os: test.get("os") || null, agent: test.get("agent") || null, status: {}, busy: false, error: "", added: test.get("added") === "1"};
 const $ = h => { document.getElementById("step").innerHTML = h; };
-const pages = ["signin", "os", "agent", "steps"];
+const pages = () => ["signin", "os", "agent", "steps"].concat(S.due || S.page === "feedback" ? ["feedback"] : []);
+// "Found a bug? Have an idea?": the last page of a first setup, one time. The app keeps the mark (PublikReport.stepDue).
+const stepDue = async () => native ? (await call("step")).due : test.get("due") === "1";
+function feedback() { S.due = false; go("steps"); tell("report"); }
 function go(page) { S.page = page; S.error = ""; draw(); }
 function agents() { return S.agent === "both" ? ["claude", "codex"] : [S.agent]; }
 const NAME = {claude: "Claude Code", codex: "Codex"};
@@ -127,8 +132,8 @@ async function demo() {
 function draw() {
   tell("page", S.page);
   document.getElementById("demo").style.visibility = "visible";
-  const at = pages.indexOf(S.page);
-  document.getElementById("dots").innerHTML = pages.map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("");
+  const at = pages().indexOf(S.page);
+  document.getElementById("dots").innerHTML = pages().map((_, i) => `<i class="${i <= at ? "on" : ""}"></i>`).join("");
   const err = S.error ? `<p class="err">${S.error}</p>` : "";
   if (S.page === "signin") {
     if (S.status.token === false) return $(`<h2>Sign in with publik</h2><p>This copy has no publik app token. The sign-in is off.</p><div class="row"><span></span><button class="main" onclick="go('os')">Continue</button></div>`);
@@ -142,6 +147,13 @@ function draw() {
   if (S.page === "agent") return $(`<h2>Which agent do you use?</h2>
       <div class="pick">${["claude", "codex", "both"].map(a => `<button class="${S.agent === a ? "sel" : ""}" onclick="S.agent='${a}';S.added=false;draw()">${a === "both" ? "Both" : NAME[a]}</button>`).join("")}</div>
       <div class="row"><button onclick="go('os')">Back</button><button class="main" ${S.agent ? "" : "disabled"} onclick="go('steps')">Continue</button></div>`);
+  if (S.page === "feedback") {
+    $(`<div class="bug">${document.querySelector("#bug svg").outerHTML}</div><h2>Found a bug? Have an idea?</h2>
+      <p>Press this button at the top right at any time. Tell us what is broken, what you miss, or what you think of Key Condom.</p>
+      <p><b>Leave your email, and we will respond to you within 24 hours.</b></p>
+      <div class="row"><button onclick="feedback()">Send Feedback</button><button class="main" onclick="call('quit')">Got It</button></div>`);
+    return document.querySelector("#step .main").focus();
+  }
   const list = agents(), both = list.length > 1;
   const names = list.map(a => NAME[a]).join(" and ");
   const top = S.added
@@ -155,14 +167,19 @@ function draw() {
       <li>macOS asks for the Accessibility permission the first time. Allow it for the app that runs ${NAME[a]}${a === "claude" ? " (your terminal or the Claude app)" : " (your terminal or the Codex app)"}.</li>
     </ol>`).join("");
   $(`<h2>Add Key Condom to ${names}</h2>${top}${per}
-     ${S.added ? `<div class="row"><span></span><button class="main" onclick="call('quit')">Close</button></div><p class="note">You can close this window. The command <code>keycondom</code> stays.</p>` : ""}`);
+     ${S.added ? `<div class="row"><span></span>${S.due ? `<button class="main" onclick="go('feedback')">Continue</button>` : `<button class="main" onclick="call('quit')">Close</button>`}</div><p class="note">You can close this window. The command <code>keycondom</code> stays.</p>` : ""}`);
+  if (S.added) document.querySelector("#step .main").scrollIntoView({block: "nearest"});    // two agents or a small screen: the button is below the edge
 }
 (async () => {
   call("refresh");   // after an app update: the installed command and skill files get the new version
   S.status = await call("status");
-  if (S.page === "signin" && S.status.signed_in) S.page = "os";
+  const known = S.page === "signin" && S.status.signed_in, due = await stepDue();
+  const has = known && (S.status.claude || S.status.codex);    // the setup is finished. A person who only signed in is still in it: no card
+  if (known) S.page = "os";
   if (!S.os) S.os = "mac";
+  S.due = due && !has;
   draw();
+  if (has && due && !test.get("autodemo")) tell("step_card");    // a person who has the app already: a card on this page
   if (test.get("autodemo")) setTimeout(demo, 1500);
 })();
 </script></body></html>

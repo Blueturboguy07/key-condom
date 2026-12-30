@@ -2,7 +2,7 @@
 
 Only FAKE values are used. The tests print lengths and yes/no results, never a field value.
 
-    python windows/test_claw.py frames|helper|overlay|e2e|report
+    python windows/test_claw.py frames|helper|overlay|e2e|report|step
 """
 import json
 import os
@@ -307,8 +307,54 @@ def report():
         window.kill()
 
 
+def step():
+    """The card "Found a bug? Have an idea?": Enter is Got It, it shows one time, and Send Feedback opens the report window."""
+    import ctypes
+
+    def press(vk):
+        for up in (0, 2):
+            ctypes.windll.user32.keybd_event(vk, 0, up, 0)
+        time.sleep(0.6)
+
+    def start(name, place, new=True):
+        home = WORK / name
+        if new:
+            shutil.rmtree(home, ignore_errors=True)
+        p = subprocess.Popen([str(CLAW), "step", place], env=dict(os.environ, KEYCONDOM_HOME=str(home), PUBLIK_ORIGIN="http://127.0.0.1:9"))
+        time.sleep(3)
+        return p, home / "feedback-step"
+
+    def ends(p):
+        try:
+            return p.wait(timeout=8) == 0
+        except subprocess.TimeoutExpired:
+            p.kill()
+            return False
+
+    card, mark = start("home-step", "menu")
+    shot("report-step.png")
+    check(card.poll() is None and not mark.exists(), "step: the card is open")
+    press(0x0D)
+    check(ends(card) and mark.exists(), "step: Enter is Got It, and the mark is there")
+    card, _ = start("home-step", "menu", new=False)
+    check(card.poll() == 0, "step: no card at the second start")
+    card, mark = start("home-step-2", "command")
+    shot("report-step-command.png")
+    press(0x1B)
+    check(ends(card) and mark.exists(), "step: Escape closes it, and the mark is there")
+    card, mark = start("home-step-3", "menu")
+    press(0x09)
+    press(0x20)     # Tab, Space: Send Feedback
+    time.sleep(3)
+    check(mark.exists(), "step: Send Feedback closes the card")
+    check(by_label((claw_json("fields") or {}).get("fields", []), "Email (optional)") is not None, "step: the report window is in front")
+    shot("report-from-step.png")
+    press(0x1B)
+    check(ends(card), "step: Escape closes the report window, and the program ends")
+
+
 if __name__ == "__main__":
-    tests = {"frames": frames, "helper": helper, "overlay": overlay, "e2e": e2e, "report": report}
+    tests = {"frames": frames, "helper": helper, "overlay": overlay, "e2e": e2e, "report": report, "step": step}
     name = sys.argv[1] if len(sys.argv) > 1 else ""
     if name not in tests:
         sys.exit("usage: test_claw.py " + "|".join(tests))

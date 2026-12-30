@@ -1467,8 +1467,11 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
         }
         if op == "quit" { NSApp.terminate(nil); return }
         if op == "report" { PublikReport.present(); return }
+        if op == "step" { web?.evaluateJavaScript("window.__reply(\(id), '{\"due\":\(PublikReport.stepDue)}')", completionHandler: nil); return }
+        if op == "step_card" { PublikReport.showStepOnce(in: web?.window); return }
         if op == "page" {       // the report says which pages were open: these names only, never a text from the page
-            let names = ["signin": "Sign in", "os": "Choose the computer", "agent": "Choose the agent", "steps": "Add to the agent", "demo": "Demo"]
+            let names = ["signin": "Sign in", "os": "Choose the computer", "agent": "Choose the agent", "steps": "Add to the agent", "demo": "Demo", "feedback": "Found a bug"]
+            stepIsOpen = m["name"] as? String == "feedback"
             if let name = names[m["name"] as? String ?? ""] { PublikReport.page(name) }
             return
         }
@@ -1492,6 +1495,9 @@ final class AppBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         decisionHandler(action.request.url?.isFileURL == true ? .allow : .cancel)
     }
+    /// The page "Found a bug? Have an idea?" is open. Every way out of it counts as seen: a button, the red button, Quit.
+    private var stepIsOpen = false { didSet { if oldValue, !stepIsOpen { PublikReport.stepSeen() } } }
+    func applicationWillTerminate(_ notification: Notification) { stepIsOpen = false }
     // terminate, not exit: Sparkle installs a downloaded update when the app quits
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
     // the menu of the icon in the Dock
@@ -1530,7 +1536,8 @@ func runApp() {
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
     config.userContentController.add(bridge, name: "kc")
-    let frame = NSRect(x: 0, y: 0, width: 600, height: 790)
+    // Not higher than the room between the menu bar and the Dock (28 is the title bar): the last button must not lie behind the Dock. The page scrolls.
+    let frame = NSRect(x: 0, y: 0, width: 600, height: min(790, (NSScreen.main?.visibleFrame.height ?? 818) - 28))
     let web = PageView(frame: frame, configuration: config)
     web.navigationDelegate = bridge
     bridge.web = web
