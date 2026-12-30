@@ -77,7 +77,7 @@ jobs:
           # an update of a finished setup: the card "Found a bug? Have an idea?" opens after the installer, one time
           foreach ($first in $true, $false) {
             $p = Start-Process dist\key-condom-setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -PassThru
-            $p.WaitForExit()
+            if (-not $p.WaitForExit(120000)) { throw "the installer does not end" }
             Start-Sleep 5
             $card = Get-Process claw -ErrorAction SilentlyContinue
             if ([bool]$card -ne $first) { throw "the card after the update: wanted $first, got $([bool]$card)" }

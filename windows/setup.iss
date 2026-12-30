@@ -43,7 +43,7 @@ end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
-  if CurPageID = wpFinished then
+  if (CurPageID = wpFinished) and (WizardForm.RunList.Items.Count > 0) then    // a silent installation has an empty list
     SetsUp := WizardForm.RunList.Checked[0];
   Result := True;
 end;
