@@ -173,11 +173,12 @@ function draw() {
   call("refresh");   // after an app update: the installed command and skill files get the new version
   S.status = await call("status");
   const known = S.page === "signin" && S.status.signed_in, due = await stepDue();
+  const has = known && (S.status.claude || S.status.codex);    // the setup is finished. A person who only signed in is still in it: no card
   if (known) S.page = "os";
   if (!S.os) S.os = "mac";
-  S.due = due && !known;
+  S.due = due && !has;
   draw();
-  if (known && due && !test.get("autodemo")) tell("step_card");    // a person who has the app already: a card on this page
+  if (has && due && !test.get("autodemo")) tell("step_card");    // a person who has the app already: a card on this page
   if (test.get("autodemo")) setTimeout(demo, 1500);
 })();
 </script></body></html>
