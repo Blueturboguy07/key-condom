@@ -1536,7 +1536,8 @@ func runApp() {
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
     config.userContentController.add(bridge, name: "kc")
-    let frame = NSRect(x: 0, y: 0, width: 600, height: 790)
+    // Not higher than the room between the menu bar and the Dock (28 is the title bar): the last button must not lie behind the Dock. The page scrolls.
+    let frame = NSRect(x: 0, y: 0, width: 600, height: min(790, (NSScreen.main?.visibleFrame.height ?? 818) - 28))
     let web = PageView(frame: frame, configuration: config)
     web.navigationDelegate = bridge
     bridge.web = web

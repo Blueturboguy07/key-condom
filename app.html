@@ -168,6 +168,7 @@ function draw() {
     </ol>`).join("");
   $(`<h2>Add Key Condom to ${names}</h2>${top}${per}
      ${S.added ? `<div class="row"><span></span>${S.due ? `<button class="main" onclick="go('feedback')">Continue</button>` : `<button class="main" onclick="call('quit')">Close</button>`}</div><p class="note">You can close this window. The command <code>keycondom</code> stays.</p>` : ""}`);
+  if (S.added) document.querySelector("#step .main").scrollIntoView({block: "nearest"});    // two agents or a small screen: the button is below the edge
 }
 (async () => {
   call("refresh");   // after an app update: the installed command and skill files get the new version

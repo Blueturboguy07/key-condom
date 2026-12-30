@@ -8,7 +8,7 @@ const check = (name, ok, more = "") => { console.log((ok ? "PASS  " : "FAIL  ") 
 
 async function open(status, due = true) {
   const sent = [], parts = {};
-  const document = {getElementById: id => parts[id] ??= {style: {}, innerHTML: ""}, querySelector: () => ({outerHTML: "", focus() {}})};
+  const document = {getElementById: id => parts[id] ??= {style: {}, innerHTML: ""}, querySelector: () => ({outerHTML: "", focus() {}, scrollIntoView() {}})};
   const window = {webkit: {messageHandlers: {kc: {postMessage(m) {
     sent.push(m.op);
     if (m.op === "integrate") status = {...status, claude: true};
